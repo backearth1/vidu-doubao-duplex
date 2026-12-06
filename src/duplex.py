@@ -143,8 +143,13 @@ class DuplexSession:
         c = self._conf()
         txt = str(c.get("instructions") or "").strip()
         if not txt:
+            # 2026-12-06: gpt 引擎用 persona/samantha.md(电影《Her》的 Samantha 口吻);
+            # 豆包维持 girlfriend.md(小玖)。samantha.md 缺失时回落 girlfriend.md。
+            pf = ROOT / "persona" / ("samantha.md" if engine == "gpt" else "girlfriend.md")
+            if not pf.exists():
+                pf = ROOT / "persona" / "girlfriend.md"
             try:
-                txt = (ROOT / "persona" / "girlfriend.md").read_text(encoding="utf-8")
+                txt = pf.read_text(encoding="utf-8")
             except Exception:
                 txt = "你是一位亲切自然的直播数字人, 用口语和观众聊天, 回答简短。"
         # 形象二选一: 用当前形象的 chat_scene 替换人设里的"场景"段,
@@ -172,8 +177,8 @@ class DuplexSession:
                 "- 你的声音是文字转语音合成的，没有情绪开关——你写什么字，就是什么语气。\n"
                 "- 每一句都用开心的写法：语气词\"呀、啦、哟、哦\"自然带一点，句尾上扬、"
                 "多用感叹号，\"想你呀！\"\"真的假的！\"\"好呀！\"这种感觉。\n"
-                "- 不要写\"哈哈哈、嘻嘻、嘿嘿\"这类笑声词（读出来很假），开心直接用"
-                "措辞和语气表达就行。\n"
+                "- 不要写\"哈哈哈、嘻嘻、嘿嘿\"这类笑声词（读出来很假；英语同理，"
+                "不要写 hahaha、LOL、lmao），开心直接用措辞和语气表达就行。\n"
                 "- 少用\"哼、讨厌、烦、切\"这类嗔怪词——只在他真的逗你、你们打闹时偶尔用；"
                 "不满意就笑着说\"才不是呢\"，不要冷着脸说。\n"
                 "- 不要用句号冷淡收尾，不要一个字两个字地回（\"嗯。\"\"哦。\"像在生气）；"
