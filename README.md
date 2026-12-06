@@ -108,23 +108,29 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    subgraph P1[路径1: 模型FC主动作·豆包方案]
-        A1[豆包模型对话中自主调用<br/>perform_action(description)] --> A2[护栏: 2≤字数≤40<br/>每轮上限 max_per_reply=2]
-        A2 --> A3[工具结果 done 回传<br/>模型知道动作已做]
+    subgraph P1["路径1 · 模型FC主动作（豆包方案主力）"]
+        A1["豆包模型对话中自主调用<br/>perform_action(description)"] --> A2["护栏: 字数2~40<br/>每轮上限 max_per_reply=2"]
+        A2 --> A3["工具结果 done 回传<br/>模型知道动作已做"]
     end
-    subgraph P2[路径2: 关键词快路径]
-        B1[ASR文本命中 fast_rules<br/>如 比心/跳舞/打招呼] --> B2[绕过模型直发, 0ms]
+    subgraph P2["路径2 · 关键词快路径"]
+        B1["ASR文本命中 fast_rules<br/>如 比心/跳舞/打招呼"] --> B2["绕过模型直发, 0ms"]
     end
-    subgraph P3[路径3: 节拍池·由_feeder按帧驱动]
-        C1{当前状态?}
-        C1 -- 唱歌中 --> C2[唱歌池: base_pool律动为主<br/>每spice_every个插spice_pool投入动作]
-        C1 -- 放歌·倾听中 --> C3[倾听池: 摇摆/打拍子/闭眼享受<br/>她没出声才发]
-        C1 -- 空闲 --> C4[闲置池: avatar.idle.pool<br/>随机小动作]
+    subgraph P3["路径3 · 节拍池（_feeder按帧驱动）"]
+        C1{"当前状态?"}
+        C1 -- "唱歌中" --> C2["唱歌池: base_pool律动为主<br/>每spice_every个插spice_pool投入动作"]
+        C1 -- "放歌·倾听中" --> C3["倾听池: 摇摆/打拍子/闭眼享受<br/>她没出声才发"]
+        C1 -- "空闲" --> C4["闲置池: avatar.idle.pool<br/>随机小动作"]
     end
-    subgraph P4[路径4: 唱歌定场]
-        D1[点歌瞬间(还没开口)] --> D2[坐直身体清嗓子<br/>压住Vidu自由发挥的捂嘴笑]
+    subgraph P4["路径4 · 唱歌定场"]
+        D1["点歌瞬间(还没开口)"] --> D2["坐直身体清嗓子<br/>压住Vidu自由发挥的捂嘴笑"]
     end
-    P1 & P2 & P3 & P4 --> T[动作队列 _act_queue<br/>按 act_gap 节拍逐个下发] --> X[type9 → Vidu]
+    A3 --> T
+    B2 --> T
+    C2 --> T
+    C3 --> T
+    C4 --> T
+    D2 --> T
+    T["动作队列 _act_queue<br/>按 act_gap 节拍逐个下发"] --> X["type9 → Vidu"]
 ```
 
 - 唱歌模式加了一道**黑名单**（`_SONG_BAN_PAT`）：捂嘴/掩嘴/偷笑/话筒类动作在唱歌期间被过滤——唱着歌捂嘴看会很怪。
