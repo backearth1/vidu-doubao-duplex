@@ -1608,8 +1608,11 @@ class DuplexSdpBody(BaseModel):
 async def duplex_sdp(body: DuplexSdpBody, sid: str = ""):
     """GPT 模式: 浏览器 WebRTC offer → 网关 answer(Key 只在服务器)。"""
     try:
-        answer = await _duplex_get(sid).sdp_exchange(body.sdp)
-        return {"sdp": answer}
+        s = _duplex_get(sid)
+        answer = await s.sdp_exchange(body.sdp)
+        # gpt-live: 人设文本一并下发, 浏览器在 session.started 回显为空时
+        # 用 session.instructions.append(delegation_id=null) 补注(见 connectGpt)
+        return {"sdp": answer, "instructions": getattr(s, "gpt_persona", "") or ""}
     except RuntimeError as e:
         raise err(502, str(e)) from e
 

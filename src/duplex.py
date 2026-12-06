@@ -770,8 +770,17 @@ class DuplexSession:
             #             sillage(法) tempo(葡)
             session["audio"] = {"output": {"voice": v}}
         _log(f"🔊 GPT会话注入: model={session['model']} voice={v or '(网关默认)'}")
-        if self._conf().get("instructions") or (ROOT / "persona" / "girlfriend.md").exists():
-            session["instructions"] = self._instructions("gpt")
+        # 2026-12-06 官方文档(developers.openai.com/api/docs/guides/live-conversations)
+        # 确认: session.instructions 就是人设字段(上限 16,384 tokens), 官方 API 已接受
+        # 并在 session.started 里回显(实测)。再加双保险: 桥把人设文本随 SDP 响应下发
+        # 给浏览器; 若 DC 里 session.started 回显 instructions 为空(偶发丢弃), 浏览器
+        # 用 session.instructions.append(delegation_id=null —— 官方文档
+        # "Use null for session-wide context"; 单条 content ≤500 tokens)分块补注,
+        # 该路径已端到端实测生效(PINEAPPLE 标记实验)。
+        self.gpt_persona = ""
+        if self._conf().get("instructions") or (ROOT / "persona" / "samantha.md").exists():
+            self.gpt_persona = self._instructions("gpt")
+            session["instructions"] = self.gpt_persona
         # ⚠ 代理网关不收 session.tools(2026-11-26)→ 不发工具, 动作通道暂缺;
         #   另: 代理网关拒收顶层 model 字段(unknown field "model"), 别加。
         import httpx

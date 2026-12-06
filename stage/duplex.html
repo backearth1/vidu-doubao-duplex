@@ -210,6 +210,7 @@ button.mic-on{background:var(--ok); border-color:var(--ok); color:#04180d; font-
 const $ = id => document.getElementById(id);
 const state = { phase:"idle", engine:"doubao", ws:null, micStream:null, ac:null, node:null,
                 rtcEngine:null, joined:false, micOn:true, buf:[], micStarting:false,
+                gptPersona:"", gptPersonaDone:false,
                 micSentMs:0, sid:null,
                 pc:null, dc:null, remoteAudioStream:null, audio:null };
 
@@ -552,6 +553,64 @@ function waitIce(pc, timeoutMs){
     };
   });
 }
+/* ── gpt 人设补注(官方路径) ──
+   官方文档: session.instructions.append 带 delegation_id:null 即 session 级上下文
+   ("Use null for session-wide context"), 单条 content ≤500 tokens。
+   仅当 session.started 回显的 instructions 为空(创建时被丢)才补, 避免重复注入。 */
+function personaTokens(s){
+  let t = 0; for (const ch of s) t += ch.charCodeAt(0) > 0x2e80 ? 1 : 0.25;
+  return t;
+}
+function chunkPersona(t){
+  const chunks = []; let cur = "";
+  for (const line of t.split("\n")){
+    const cand = cur ? cur + "\n" + line : line;
+    if (cur && personaTokens(cand) > 380){ chunks.push(cur); cur = line; }
+    else cur = cand;
+    while (personaTokens(cur) > 380){          // 单段超长 → 硬切
+      const cut = Math.max(1, Math.floor(cur.length * 380 / personaTokens(cur)));
+      chunks.push(cur.slice(0, cut)); cur = cur.slice(cut);
+    }
+  }
+  if (cur.trim()) chunks.push(cur);
+  return chunks;
+}
+async function gptInjectPersona(){
+  const dc = state.dc;
+  if (!dc || dc.readyState !== "open" || !state.gptPersona) return;
+  const chunks = chunkPersona(state.gptPersona);
+  chatLine("sys", `—— 会话未携带人设, 按官方 session.instructions.append 补注 ${chunks.length} 段 ——`);
+  for (let i = 0; i < chunks.length; i++){
+    const eid = "persona_" + i;
+    const acked = new Promise(res => {
+      const h = e => {
+        let d; try{ d = JSON.parse(e.data); }catch(_){ return; }
+        // 只认 appended 确认; 出错时 appended 不会来, 由 6s 超时兜底判失败
+        if (d.type === "session.instructions.appended"){
+          dc.removeEventListener("message", h); res(true);
+        }
+      };
+      dc.addEventListener("message", h);
+      setTimeout(() => { dc.removeEventListener("message", h); res(false); }, 6000);
+    });
+    dc.send(JSON.stringify({type:"session.instructions.append", event_id:eid,
+                            delegation_id:null, content:chunks[i]}));
+    const ok = await acked;
+    if (!ok){ chatLine("warn", `⚠ 人设补注第 ${i+1} 段未被确认, 停止后续段`); return; }
+    await new Promise(r => setTimeout(r, 150));
+  }
+  chatLine("sys", "—— 人设补注完成 ——");
+}
+function onGptSessionStarted(d){
+  if (state.gptPersonaDone) return;
+  state.gptPersonaDone = true;
+  const si = String((d.session || {}).instructions || "");
+  if (si.length > 40){
+    chatLine("sys", `—— 会话已携带人设(${si.length} 字符), 无需补注 ——`);
+  } else {
+    gptInjectPersona().catch(() => {});
+  }
+}
 async function connectGpt(micStream){
   const pc = new RTCPeerConnection();
   state.pc = pc;
@@ -560,6 +619,7 @@ async function connectGpt(micStream){
   state.dc = dc;
   dc.onmessage = e => {
     let d; try{ d = JSON.parse(e.data); }catch(_){ return; }
+    if (d.type === "session.started") onGptSessionStarted(d);
     if (state.ws && state.ws.readyState === 1)
       state.ws.send(JSON.stringify({type:"event", data:d}));
   };
@@ -582,8 +642,14 @@ async function connectGpt(micStream){
     let msg = ""; try{ msg = (await r.json()).detail || ""; }catch(_){}
     throw new Error(msg || ("SDP 交换失败 HTTP " + r.status));
   }
-  const {sdp} = await r.json();
+  const {sdp, instructions} = await r.json();
+  state.gptPersona = instructions || "";
+  state.gptPersonaDone = false;
   await pc.setRemoteDescription({type:"answer", sdp});
+  // 兜底: 个别情况下 session.started 不来, 8s 后直接补注
+  setTimeout(() => {
+    if (!state.gptPersonaDone){ state.gptPersonaDone = true; gptInjectPersona().catch(()=>{}); }
+  }, 8000);
   chatLine("sys", "—— GPT 网关已接通(WebRTC) ——");
 }
 function captureRemoteAudio(stream){
