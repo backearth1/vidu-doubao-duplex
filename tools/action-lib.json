@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "note": "自定义动作库: LLM 回复里用 [动作:名称] 选这里的动作; 名称原样作为 type9 指令发给 Vidu",
+  "actions": [
+    {
+      "name": "俏皮眨眼",
+      "enabled": true
+    },
+    {
+      "name": "假装生气",
+      "enabled": true
+    },
+    {
+      "name": "打个激灵",
+      "enabled": true
+    },
+    {
+      "name": "抱胸鄙视",
+      "enabled": true
+    },
+    {
+      "name": "拍手叫好",
+      "enabled": true
+    },
+    {
+      "name": "挥手打招呼",
+      "enabled": true
+    },
+    {
+      "name": "挥拳加油",
+      "enabled": true
+    },
+    {
+      "name": "捧脸害羞",
+      "enabled": true
+    },
+    {
+      "name": "掩嘴偷笑",
+      "enabled": true
+    },
+    {
+      "name": "摇头晃脑",
+      "enabled": true
+    },
+    {
+      "name": "撒娇晃身",
+      "enabled": true
+    },
+    {
+      "name": "歪头思考",
+      "enabled": true
+    },
+    {
+      "name": "比心",
+      "enabled": true
+    },
+    {
+      "name": "竖大拇指",
+      "enabled": true
+    },
+    {
+      "name": "笑到后仰",
+      "enabled": true
+    },
+    {
+      "name": "撩头发",
+      "enabled": true
+    },
+    {
+      "name": "把头发别到耳后",
+      "enabled": true
+    },
+    {
+      "name": "双手拢发",
+      "enabled": true
+    },
+    {
+      "name": "手抚项链",
+      "enabled": true
+    },
+    {
+      "name": "拨碎发",
+      "enabled": true
+    },
+    {
+      "name": "指窗外城市",
+      "enabled": true
+    },
+    {
+      "name": "扶丸子头",
+      "enabled": true
+    }
+  ]
+}

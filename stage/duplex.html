@@ -1,0 +1,841 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>S2+S2S音频测试</title>
+<!-- 阿里 ARTC Web SDK(与舞台页同款; 只订阅不推流) -->
+<script src="https://g.alicdn.com/apsara-media-box/imp-web-rtc/7.1.9/aliyun-rtc-sdk.js"></script>
+<style>
+:root{
+  --bg:#0b0f17; --panel:#111827; --panel2:#0e1522; --line:#1f2a3c;
+  --txt:#e5edf8; --dim:#8fa0b8; --acc:#5ea0ff; --ok:#39c98e; --warn:#f0a13c; --bad:#ff6b6b;
+}
+*{box-sizing:border-box; margin:0; padding:0}
+html,body{height:100%}
+body{background:radial-gradient(1200px 700px at 70% -10%, #14203a 0%, var(--bg) 55%);
+  color:var(--txt); font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif; overflow:hidden}
+#app{display:flex; flex-direction:column; height:100%}
+
+/* ── 顶栏 ── */
+header{display:flex; align-items:center; gap:12px; padding:10px 16px;
+  border-bottom:1px solid var(--line); background:rgba(17,24,39,.7)}
+header h1{font-size:16px; font-weight:600}
+.dot{width:9px; height:9px; border-radius:50%; background:#556; display:inline-block; margin-right:6px}
+.dot.live{background:var(--ok); box-shadow:0 0 8px var(--ok)}
+.dot.creating{background:var(--warn)}
+.dot.ended{background:var(--bad)}
+#phaseTxt{color:var(--dim); font-size:12px}
+.spacer{flex:1}
+button{background:var(--panel2); color:var(--txt); border:1px solid var(--line);
+  border-radius:8px; padding:7px 14px; cursor:pointer; font-size:13px}
+button:hover{border-color:var(--acc)}
+button:disabled{opacity:.4; cursor:not-allowed}
+button.primary{background:var(--acc); border-color:var(--acc); color:#08101f; font-weight:600}
+button.danger{background:var(--bad); border-color:var(--bad); color:#1b0505; font-weight:600}
+button.mic-on{background:var(--ok); border-color:var(--ok); color:#04180d; font-weight:600}
+
+/* ── 主区 ── */
+#main{flex:1; display:flex; min-height:0}
+#left{flex:1.6; display:flex; flex-direction:column; min-width:0}
+#stageBox{flex:1; position:relative; background:#000; min-height:0}
+#stageBox video{width:100%; height:100%; object-fit:contain; display:block}
+#mask{position:absolute; inset:0; display:flex; flex-direction:column; gap:14px;
+  align-items:center; justify-content:center; background:rgba(8,12,20,.86); z-index:5; text-align:center}
+#maskCap{color:var(--dim); max-width:420px}
+#ctl{display:flex; gap:10px; padding:10px 14px; border-top:1px solid var(--line);
+  background:rgba(14,21,34,.75); align-items:center; flex-wrap:wrap}
+#sayInput{flex:1; min-width:200px; background:var(--panel2); border:1px solid var(--line);
+  border-radius:8px; color:var(--txt); padding:8px 12px; font-size:13px}
+#micHint{color:var(--dim); font-size:12px}
+
+/* ── 右侧字幕/对话 ── */
+#right{width:340px; border-left:1px solid var(--line); display:flex; flex-direction:column;
+  background:rgba(13,18,30,.6); min-height:0}
+#right h2{font-size:13px; color:var(--dim); font-weight:500; padding:10px 14px;
+  border-bottom:1px solid var(--line)}
+#chat{flex:1; overflow-y:auto; padding:10px 14px; display:flex; flex-direction:column; gap:8px}
+.line{padding:8px 12px; border-radius:10px; max-width:92%; font-size:13px; white-space:pre-wrap; word-break:break-word}
+.line.me{align-self:flex-end; background:#1c2b45; border:1px solid #2b3f61; color:#cfe0fa}
+.line.dh{align-self:flex-start; background:var(--panel2); border:1px solid var(--line)}
+.line.sys{align-self:center; color:var(--dim); font-size:12px; background:none; border:none}
+.line.warn{align-self:center; color:var(--warn); font-size:12px; background:none; border:none}
+
+/* ── 设置抽屉 ── */
+#drawer{position:fixed; top:0; right:-420px; width:400px; height:100%; z-index:50;
+  background:var(--panel); border-left:1px solid var(--line); padding:16px;
+  overflow-y:auto; transition:right .25s}
+#drawer.open{right:0}
+#drawer h3{font-size:14px; margin:14px 0 8px; color:var(--acc)}
+#drawer label{display:block; color:var(--dim); font-size:12px; margin:8px 0 4px}
+#drawer input,#drawer textarea{width:100%; background:var(--panel2); border:1px solid var(--line);
+  border-radius:8px; color:var(--txt); padding:8px 10px; font-size:13px}
+#drawer textarea{min-height:120px; resize:vertical; font-family:inherit}
+.hint{color:var(--dim); font-size:11px; line-height:1.5; margin-top:4px}
+#toast{position:fixed; top:18px; left:50%; transform:translateX(-50%); z-index:99;
+  background:#1c2b45; border:1px solid var(--acc); border-radius:10px; padding:9px 18px;
+  display:none; max-width:80%; font-size:13px}
+#toast.bad{border-color:var(--bad); background:#2d1416}
+
+/* ── 手机适配(2026-11-26, 二次修): 窄屏上下堆叠。视频**固定高度**(34dvh, 不再
+      flex 撑满整屏——之前把挂断栏/聊天记录挤出视口且 overflow:hidden 滚不到),
+      并 object-fit:cover 填满裁切(不留黑边自适应); 挂断栏紧贴视频; 聊天记录
+      吃掉剩余全部空间; 输入框 16px 防 iOS 聚焦自动放大; 抽屉全屏 ── */
+@supports (height:100dvh){ html,body{height:100dvh} }
+@media (max-width: 820px){
+  body{font-size:15px}
+  header{padding:8px 12px; gap:8px}
+  header h1{font-size:14px}
+  #main{flex-direction:column}
+  #left{flex:0 0 auto; min-height:0}
+  /* 手机竖屏: 视频框按真实比例显示(元数据到手 JS 会锁 aspect-ratio), 高度封顶
+     62dvh, contain 完整不裁人; 之前 cover 在竖屏把头/身体裁掉(显示不全) */
+  #stageBox{flex:0 0 auto; width:100%; min-height:0; max-height:62dvh;
+            aspect-ratio:9/16}
+  #stageBox video{object-fit:contain}
+  #mask{padding:14px 12px}
+  #maskCap{max-width:94%; font-size:13px}
+  #ctl{flex:0 0 auto; gap:8px; padding:8px 10px;
+       padding-bottom:calc(8px + env(safe-area-inset-bottom))}
+  #right{flex:1 1 auto; width:auto; min-height:0; border-left:none; border-top:1px solid var(--line)}
+  button{padding:10px 16px; font-size:14px; min-height:40px}
+  #sayInput{font-size:16px; padding:10px 12px; flex:1 1 120px; min-width:0}
+  #micHint{display:none}          /* 手机上省空间: 提示并进按钮文案 */
+  #right h2{padding:8px 12px}
+  #chat{padding:8px 12px}
+  .line{font-size:14px}
+  #drawer{width:100%; right:-100%; border-left:none}
+  #drawer input,#drawer textarea,#drawer select{font-size:16px}
+  #toast{max-width:92%}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>S2+S2S音频测试</h1>
+    <span><span class="dot" id="phaseDot"></span><span id="phaseTxt">未连线</span></span>
+    <span class="spacer"></span>
+    <a href="/stage" style="color:var(--dim);font-size:12px">舞台页</a>
+    <button id="btnDrawer">⚙ 设置</button>
+  </header>
+
+  <div id="main">
+    <div id="left">
+      <div id="stageBox">
+        <video id="video" playsinline autoplay muted></video>
+        <div id="mask">
+          <div style="font-size:15px">豆包端到端全双工语音 · Vidu S2 渲染</div>
+          <div id="maskCap">浏览器麦克风 → 语音大模型(听+想+说一体) → 音频喂 Vidu 口型推流。<br>
+            需要授权麦克风; 本页允许采集<b>仅麦克风</b>(不采集摄像头/屏幕)。<br>
+            <b>建议戴耳机</b>: 外放时她的声音会被麦克风收回去, 她会自己跟自己聊起来。</div>
+          <div style="display:flex; gap:8px">
+            <button class="primary" id="btnStart" style="font-size:15px;padding:10px 26px">开始连线</button>
+          </div>
+          <div id="engPick" style="display:flex; gap:6px; align-items:center">
+            <span style="color:var(--dim);font-size:12px">语音引擎</span>
+            <button id="engDoubao" class="mic-on">豆包全双工</button>
+            <button id="engGpt">GPT (gpt-live-1.1)</button>
+          </div>
+        </div>
+      </div>
+      <div id="ctl">
+        <button id="btnMic" disabled>🎙 麦克风未开启</button>
+        <button class="danger" id="btnStop" disabled>挂断</button>
+        <input id="sayInput" placeholder="让她直接说一句话(回车发送, 不经麦克风)">
+        <span id="micLvl" style="color:var(--dim);font-size:12px;white-space:nowrap"></span>
+        <span id="micHint"></span>
+      </div>
+    </div>
+    <div id="right">
+      <h2>对话记录</h2>
+      <div id="chat"></div>
+    </div>
+  </div>
+</div>
+
+<div id="drawer">
+  <h3>豆包全双工设置</h3>
+  <label>人物形象(avatar_id 二选一, 下一场生效)</label>
+  <select id="s_avatar_sel"></select>
+  <div class="hint">每个形象自带场景包: 人设场景/动作导演形体/闲置动作池跟着一起换,
+    画面和话术不穿帮。切换后需<b>挂断重开</b>才生效。</div>
+  <label>API Key</label>
+  <input type="password" id="s_apikey" placeholder="已配置则留空(豆包语音控制台 → API Key 管理)">
+  <label>音色</label>
+  <select id="s_voice_sel"></select>
+  <input id="s_voice" placeholder="自定义音色ID(复刻音色等)" style="display:none;margin-top:6px">
+  <div class="hint">豆包全双工主打 4 音色(均支持唱歌/方言); 修改保存后<b>下一场</b>生效。</div>
+  <label>人设提示词 instructions(留空 = 用 persona/girlfriend.md)</label>
+  <textarea id="s_instructions" placeholder="留空使用项目内女友人设文件"></textarea>
+  <label>打招呼(连线后自动说, 留空不说话)</label>
+  <input id="s_greeting" placeholder="例如: 喂, 听得到吗?">
+  <label>语速 speed(-50~100, 0 不调)</label>
+  <input type="number" id="s_speed" placeholder="0">
+  <label>GPT 句首缓冲 jitter_ms(0=直推; 默认 400)</label>
+  <input type="number" id="s_jitter" placeholder="400">
+  <div class="hint">GPT 模式她开口前先攒这么多毫秒再喂 Vidu, 治"实时滴灌"链路的卡顿;
+    豆包模式不受影响。调大更稳但开口更慢。</div>
+  <h3>GPT (gpt-live-1.1)</h3>
+  <label>API Key(Bearer)</label>
+  <input type="password" id="s_gptkey" placeholder="已配置则留空">
+  <label>网关地址</label>
+  <input id="s_gptbase" placeholder="https://api.openai.com">
+  <label>模型</label>
+  <input id="s_gptmodel" placeholder="gpt-realtime">
+  <label>音色(2026-11-27 实测可用)</label>
+  <select id="s_gptvoice_sel"></select>
+  <input id="s_gptvoice" placeholder="自定义音色" style="display:none;margin-top:6px">
+  <div class="hint">音色经 session.audio.output.voice 传给网关(旧写法 session.voice 会被
+    拒收)。GPT 模式走浏览器 WebRTC 直连网关; 声音同样只从 Vidu 视频里听。
+    「让她直接说」和打招呼仅豆包模式支持。</div>
+  <div class="hint">GPT 模式走浏览器 WebRTC 直连网关; 声音同样只从 Vidu 视频里听。
+    「让她直接说」和打招呼仅豆包模式支持。</div>
+  <div style="margin-top:14px; display:flex; gap:8px">
+    <button class="primary" id="btnSave">保存</button>
+    <button id="btnCloseDrawer">关闭</button>
+  </div>
+  <div class="hint" id="saveHint"></div>
+</div>
+
+<div id="nowPlaying" style="display:none; position:fixed; left:14px; top:14px; z-index:60;
+     background:rgba(20,22,30,.82); border:1px solid #7c5cff55; border-radius:10px;
+     padding:8px 14px; color:#e8e6f5; font-size:13px; backdrop-filter:blur(6px)">
+  🎵 正在放: <span id="npName"></span>
+</div>
+<div id="toast"></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const state = { phase:"idle", engine:"doubao", ws:null, micStream:null, ac:null, node:null,
+                rtcEngine:null, joined:false, micOn:true, buf:[], micStarting:false,
+                micSentMs:0, sid:null,
+                pc:null, dc:null, remoteAudioStream:null, audio:null };
+
+function toast(msg, bad){
+  const t = $("toast");
+  t.textContent = msg; t.className = bad ? "bad" : "";
+  t.style.display = "block";
+  clearTimeout(t._h);
+  t._h = setTimeout(()=>{ t.style.display="none"; }, bad ? 6000 : 2600);
+}
+function chatLine(cls, text){
+  const d = document.createElement("div");
+  d.className = "line " + cls; d.textContent = text;
+  $("chat").appendChild(d);
+  while ($("chat").children.length > 300) $("chat").firstChild.remove();
+  $("chat").scrollTop = $("chat").scrollHeight;
+}
+function setPhase(p){
+  state.phase = p;
+  const names = {idle:"未连线", creating:"连线中…", live:"全双工直播中", ended:"已结束"};
+  $("phaseDot").className = "dot " + (p==="live"?"live":p==="creating"?"creating":p==="ended"?"ended":"");
+  $("phaseTxt").textContent = names[p] || p;
+  $("btnStart").disabled = (p==="live" || p==="creating");
+  $("btnStop").disabled = (p!=="live");
+  $("btnMic").disabled = (p!=="live");
+}
+
+/* ── 设置 ── */
+$("btnDrawer").onclick = ()=> $("drawer").classList.toggle("open");
+$("btnCloseDrawer").onclick = ()=> $("drawer").classList.remove("open");
+const VOICES_DOUBAO = [
+  ["Vivi 2.0(女, 可唱)", "zh_female_vv_jupiter_bigtts"],
+  ["小何 2.0(女, 可唱)", "zh_female_xiaohe_jupiter_bigtts"],
+  ["云舟 2.0(男, 可唱)", "zh_male_yunzhou_jupiter_bigtts"],
+  ["小天 2.0(男, 可唱)", "zh_male_xiaotian_jupiter_bigtts"],
+];
+/* GPT(gpt-live-1.1)实测可用音色(2026-11-27 扫描 /v1/live/sessions):
+   可用 alloy ash ballad coral echo shimmer marin cedar verse sage;
+   不可用 fable onyx nova。marin/cedar/verse 是新 gpt-realtime 音色。 */
+const VOICES_GPT = [
+  ["网关默认", ""],
+  ["Marin(女, 默认)", "marin"],
+  ["── 英语线 ──", "-"],
+  ["Alloy(中性)", "alloy"], ["Ash(男)", "ash"], ["Ballad(女)", "ballad"],
+  ["Beacon", "beacon"], ["Cedar(男)", "cedar"], ["Cinder", "cinder"],
+  ["Coral(女)", "coral"], ["Delta", "delta"], ["Echo(男)", "echo"],
+  ["Gleam", "gleam"], ["Meridian", "meridian"], ["Quartz", "quartz"],
+  ["Ripple", "ripple"], ["Sage(中性)", "sage"], ["Shimmer(女, 清亮)", "shimmer"],
+  ["Stone", "stone"], ["Verse(男)", "verse"], ["Vesper", "vesper"],
+  ["Willow(女)", "willow"],
+  ["── 多语言线 ──", "-"],
+  ["Bossa(葡)", "bossa"], ["Brise(法)", "brise"], ["Destello(西)", "destello"],
+  ["Flitz(德)", "flitz"], ["Harema(日)", "harema"], ["Juni(德)", "juni"],
+  ["Luciernaga(西)", "luciernaga"], ["Nira(印地)", "nira"], ["Noeul(韩)", "noeul"],
+  ["Nuri(德)", "nuri"], ["Shida(日)", "shida"], ["Sillage(法)", "sillage"],
+  ["Tempo(葡)", "tempo"],
+];
+function fillVoiceSel(sel, inp, list, current){
+  sel.innerHTML = "";
+  for (const [label, val] of list){
+    const o = document.createElement("option");
+    o.value = val; o.textContent = label;
+    if (val === "-") o.disabled = true;   // 分组标题不可选
+    sel.appendChild(o);
+  }
+  const oc = document.createElement("option");
+  oc.value = "__custom__"; oc.textContent = "自定义…";
+  sel.appendChild(oc);
+  if (current && !list.some(([,v])=>v===current)){  // 已存了列表外的音色 → 自定义
+    sel.value = "__custom__"; inp.style.display = ""; inp.value = current;
+  } else {
+    sel.value = current || list[0][1];
+    inp.style.display = "none"; inp.value = "";
+  }
+}
+function voiceValue(sel, inp, list){
+  const v = sel.value === "__custom__" ? inp.value.trim() : sel.value;
+  return v === "-" ? "" : v;   // 分组标题不算音色
+}
+$("s_voice_sel").onchange = ()=>{ $("s_voice").style.display = $("s_voice_sel").value==="__custom__" ? "" : "none"; };
+async function loadSettings(){
+  try{
+    const s = await (await fetch("/api/settings")).json();
+    const d = s.duplex || {};
+    fillVoiceSel($("s_voice_sel"), $("s_voice"), VOICES_DOUBAO, d.voice || "");
+    $("s_instructions").value = d.instructions || "";
+    $("s_greeting").value = d.greeting || "";
+    $("s_speed").value = d.speed ?? 0;
+    $("s_jitter").value = d.jitter_ms ?? 400;
+    $("s_apikey").placeholder = d.api_key_set ? "已配置(不显示)" : "豆包语音控制台 → API Key 管理";
+    const g = s.gptlive || {};
+    $("s_gptbase").value = g.base_url || "";
+    $("s_gptmodel").value = g.model || "";
+    fillVoiceSel($("s_gptvoice_sel"), $("s_gptvoice"), VOICES_GPT, g.voice || "");
+    $("s_gptkey").placeholder = g.api_key_set ? "已配置(不显示)" : "网关的 Bearer Key";
+    const av = s.avatar || {};
+    const sel = $("s_avatar_sel");
+    sel.innerHTML = "";
+    (av.options || []).forEach(o=>{
+      const opt = document.createElement("option");
+      opt.value = o.key; opt.textContent = o.label || o.key;
+      sel.appendChild(opt);
+    });
+    if (av.current) sel.value = av.current;
+  }catch(e){}
+}
+$("btnSave").onclick = async ()=>{
+  const patch = {duplex:{
+    voice: voiceValue($("s_voice_sel"), $("s_voice"), VOICES_DOUBAO),
+    instructions: $("s_instructions").value,
+    greeting: $("s_greeting").value.trim(),
+    speed: Number($("s_speed").value || 0),
+    jitter_ms: ($("s_jitter").value.trim() === "" ? 400 : Number($("s_jitter").value)),
+  }};
+  const k = $("s_apikey").value.trim();
+  if (k) patch.duplex.api_key = k;
+  const gpt = {};
+  const gb = $("s_gptbase").value.trim(); if (gb) gpt.base_url = gb;
+  const gm = $("s_gptmodel").value.trim(); if (gm) gpt.model = gm;
+  gpt.voice = voiceValue($("s_gptvoice_sel"), $("s_gptvoice"), VOICES_GPT);
+  const gk = $("s_gptkey").value.trim(); if (gk) gpt.api_key = gk;
+  if (Object.keys(gpt).length) patch.gptlive = gpt;
+  const avSel = $("s_avatar_sel").value;
+  if (avSel) patch.avatar = {current: avSel};
+  try{
+    const r = await fetch("/api/settings", {method:"POST",
+      headers:{"Content-Type":"application/json"}, body: JSON.stringify(patch)});
+    if (!r.ok) throw new Error(await r.text());
+    $("s_apikey").value = "";
+    $("s_gptkey").value = "";
+    $("saveHint").textContent = "已保存 ✓ " + (k ? "(下一场生效)" : "");
+    toast("设置已保存");
+  }catch(e){ toast("保存失败: " + e.message, true); }
+};
+
+/* ── 引擎选择 ── */
+function setEngine(eng){
+  state.engine = (eng === "gpt") ? "gpt" : "doubao";
+  $("engDoubao").className = state.engine === "doubao" ? "mic-on" : "";
+  $("engGpt").className = state.engine === "gpt" ? "mic-on" : "";
+}
+$("engDoubao").onclick = ()=> setEngine("doubao");
+$("engGpt").onclick = ()=> setEngine("gpt");
+
+/* ── RTC 只订阅(与舞台页同款 ARTC 接法) ── */
+function tryPlay(){
+  const v = $("video");
+  v.muted = false;
+  v.play().catch(()=>{ /* 需用户手势, 开始连线按钮就是手势 */ });
+}
+async function joinArtc(rtc){
+  if (!window.AliRtcEngine){ toast("AliRTC SDK 未加载", true); return; }
+  const eng = window.AliRtcEngine.getInstance();
+  state.rtcEngine = eng;
+  eng.on("remoteUserOnLineNotify", uid=>{ bindView(uid); setTimeout(()=>bindView(uid), 2200); });
+  eng.on("videoSubscribeStateChanged", (uid)=>bindView(uid));
+  function bindView(uid){
+    try{ eng.setRemoteViewConfig($("video"), uid, 1); }catch(e){}
+    try{ eng.setRemoteViewConfig($("video"), uid, 2); }catch(e){}
+    tryPlay();
+  }
+  // 互动直播 + 观众角色: 不推任何流(麦克风走 WS, 不走 RTC)
+  await eng.setChannelProfile("interactive_live");
+  await eng.setClientRole("live");
+  $("maskCap").textContent = "RTC 入会中 · 频道 " + rtc.channel_id + " …";
+  let joined = false, lastErr = null;
+  for (let a=1; a<=2 && !joined; a++){
+    try{ await eng.joinChannel(rtc.token, rtc.user_id); joined = true; }
+    catch(e){ lastErr = e; if (a===1) await new Promise(r=>setTimeout(r,1500)); }
+  }
+  if (!joined){
+    $("maskCap").textContent = "RTC 入会失败: " + (lastErr?.message || lastErr || "?");
+    return false;
+  }
+  state.joined = true;
+  $("mask").style.display = "none";
+  tryPlay();
+  return true;
+}
+function leaveRtc(){
+  try{ state.rtcEngine?.leaveChannel(); }catch(e){}
+  try{ state.rtcEngine?.destroy(); }catch(e){}
+  state.rtcEngine = null; state.joined = false;
+}
+
+/* ── 麦克风采集: 重采样到 16k s16le, 100ms 一包走 WS ──
+   ⚠ startMic 可能被多个入口触发(开始连线/麦克风按钮/轮询重连), 必须重入锁 +
+   context 用局部变量(中途被并发调用换成新 context 会导致 'mic16k' 未注册)。 */
+const WORKLET_SRC = `
+class Mic16k extends AudioWorkletProcessor{
+  constructor(){ super(); this.frac = 0; }
+  process(inputs){
+    const ch = inputs[0] && inputs[0][0];
+    if (ch){
+      const ratio = sampleRate / 16000;
+      const out = new Float32Array(Math.ceil(ch.length / ratio) + 2);
+      let o = 0;
+      while (this.frac < ch.length){
+        const i = Math.floor(this.frac), t = this.frac - i;
+        out[o++] = (i+1 < ch.length) ? ch[i]*(1-t) + ch[i+1]*t : ch[i];
+        this.frac += ratio;
+      }
+      this.frac -= ch.length;
+      if (o){
+        const pcm = new Int16Array(o);
+        for (let i=0;i<o;i++){ const v = Math.max(-1, Math.min(1, out[i])); pcm[i] = v<0 ? v*32768 : v*32767; }
+        this.port.postMessage(pcm.buffer, [pcm.buffer]);
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('mic16k', Mic16k);
+`;
+function feedPcm(pcm, rate){               // pcm: Int16Array; rate: 16000(豆包麦克风) / 24000(gpt远端)
+  rate = rate || 16000;
+  state.buf.push(pcm);
+  const total = state.buf.reduce((a,b)=>a+b.length, 0);
+  if (total >= rate/10){                   // ~100ms
+    const all = new Int16Array(total);
+    let o = 0;
+    for (const b of state.buf){ all.set(b, o); o += b.length; }
+    state.buf = [];
+    if (state.ws && state.ws.readyState === 1){
+      state.ws.send(all.buffer);
+      state.micSentMs += Math.round(total*1000/rate);   // 排障: 麦克风已送出多少秒
+    }
+  }
+}
+function to16kInt16(f32, fromRate){
+  const ratio = fromRate / 16000;
+  const n = Math.floor(f32.length / ratio);
+  const pcm = new Int16Array(n);
+  for (let i=0;i<n;i++){
+    const x = i*ratio, j = Math.floor(x), t = x-j;
+    const s = (j+1 < f32.length) ? f32[j]*(1-t) + f32[j+1]*t : f32[j];
+    const v = Math.max(-1, Math.min(1, s));
+    pcm[i] = v<0 ? v*32768 : v*32767;
+  }
+  return pcm;
+}
+async function startMic(){
+  if (state.micStarting || (state.micStream && state.ac)) return;
+  state.micStarting = true;
+  // 手机关键(2026-11-26): AudioContext 必须在用户手势的同步代码里创建, 否则
+  // iOS 上会一直 suspended, worklet/处理器永远不跑 → "开麦了却没声音"。
+  // 所以先建 context 并尝试 resume, 再去 await getUserMedia。
+  let ac = null;
+  try{
+    ac = new AudioContext({sampleRate:16000});
+    if (ac.state === "suspended") ac.resume().catch(()=>{});
+    // 只请求音频, 且明确不要任何视频轨道; 授权范围=麦克风
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {channelCount:1, echoCancellation:true, noiseSuppression:true, autoGainControl:true},
+      video: false});
+    if (ac.state === "suspended"){ try{ await ac.resume(); }catch(_){/* */} }
+    const url = URL.createObjectURL(new Blob([WORKLET_SRC], {type:"application/javascript"}));
+    await ac.audioWorklet.addModule(url);
+    URL.revokeObjectURL(url);
+    const src = ac.createMediaStreamSource(stream);
+    // 音量表(手机排障用): 采到声音会动, 不动=采集链路有问题
+    const an = ac.createAnalyser(); an.fftSize = 1024; src.connect(an);
+    let node;
+    if (state.engine === "gpt"){
+      // gpt 模式: 麦克风轨道直接挂 WebRTC 去网关, 不需要 worklet 采集
+      node = ac.createGain(); node.gain.value = 0;
+      src.connect(node);
+    } else {
+      try{
+        node = new AudioWorkletNode(ac, "mic16k");
+        node.port.onmessage = e => { if (state.engine === "doubao") feedPcm(new Int16Array(e.data), 16000); };
+        src.connect(node);
+      }catch(err){
+        // 兜底: worklet 注册失败(老内核/竞态) → ScriptProcessorNode(已废弃但全兼容)
+        console.warn("AudioWorklet 不可用, 降级 ScriptProcessor:", err?.message || err);
+        const sp = ac.createScriptProcessor(4096, 1, 1);
+        sp.onaudioprocess = e => { if (state.engine === "doubao") feedPcm(to16kInt16(e.inputBuffer.getChannelData(0), ac.sampleRate), 16000); };
+        node = sp;
+        src.connect(sp);
+      }
+    }
+    const sink = ac.createGain(); sink.gain.value = 0;   // 静音直通, 防回授
+    node.connect(sink); sink.connect(ac.destination);
+    state.micStream = stream; state.ac = ac; state.node = node;
+    startMicMeter(an);
+  }catch(e){
+    if (ac){ try{ await ac.close(); }catch(_){/* */} }
+    throw e;
+  } finally {
+    state.micStarting = false;
+  }
+}
+/* ── 麦克风音量表(手机排障): 说话时格子和颜色会动; 不动 = 采集链路断了 ── */
+let micMeterTimer = null, micMeterAn = null;
+const METER_BUF = new Uint8Array(1024);
+function startMicMeter(analyser){
+  micMeterAn = analyser;
+  if (micMeterTimer) clearInterval(micMeterTimer);
+  micMeterTimer = setInterval(()=>{
+    if (!micMeterAn) return;
+    micMeterAn.getByteTimeDomainData(METER_BUF);
+    let s = 0;
+    for (let i=0;i<METER_BUF.length;i++){ const d=(METER_BUF[i]-128)/128; s += d*d; }
+    const rms = Math.sqrt(s/METER_BUF.length);
+    const bars = "▁▂▃▄▅▆▇█";
+    const n = Math.max(1, Math.min(bars.length, Math.round(rms*80)+1));
+    const el = $("micLvl");
+    if (el){ el.textContent = "音量" + bars.slice(0, n) + " 已发" + Math.round(state.micSentMs/1000) + "s";
+             el.style.color = rms > 0.015 ? "var(--ok)" : "var(--dim)"; }
+  }, 250);
+}
+function stopMicMeter(){
+  micMeterAn = null;
+  if (micMeterTimer){ clearInterval(micMeterTimer); micMeterTimer = null; }
+  const el = $("micLvl"); if (el) el.textContent = "";
+}
+function stopMic(){
+  stopMicMeter();
+  try{ if (state.node?.onaudioprocess !== undefined) state.node.onaudioprocess = null; }catch(e){}
+  try{ state.node?.port?.close(); }catch(e){}
+  try{ state.node?.disconnect(); }catch(e){}
+  try{ state.ac?.close(); }catch(e){}
+  try{ state.micStream?.getTracks().forEach(t=>t.stop()); }catch(e){}
+  try{ state.dc && (state.dc.onmessage = null, state.dc.close()); }catch(e){}
+  try{ state.pc && state.pc.close(); }catch(e){}
+  try{ state.remoteAc?.close(); }catch(e){}
+  state.node = state.ac = state.micStream = null; state.buf = [];
+  state.pc = state.dc = state.remoteAc = state.remoteAudioStream = null;
+}
+
+/* ── GPT 模式(gpt-live-1.1): 浏览器 WebRTC 直连网关 ──
+   麦克风轨道 → 网关; 她的声音 → 回传服务器喂 Vidu(本地不外放, 只从视频里听)。
+   文字事件走 DataChannel → 转发服务器(字幕/打断/动作)。 */
+function waitIce(pc, timeoutMs){
+  return new Promise(res=>{
+    if (pc.iceGatheringState === "complete") return res();
+    const t = setTimeout(res, timeoutMs || 2500);
+    pc.onicegatheringstatechange = ()=>{
+      if (pc.iceGatheringState === "complete"){ clearTimeout(t); res(); }
+    };
+  });
+}
+async function connectGpt(micStream){
+  const pc = new RTCPeerConnection();
+  state.pc = pc;
+  pc.addTrack(micStream.getAudioTracks()[0], micStream);
+  const dc = pc.createDataChannel("realtime");
+  state.dc = dc;
+  dc.onmessage = e => {
+    let d; try{ d = JSON.parse(e.data); }catch(_){ return; }
+    if (state.ws && state.ws.readyState === 1)
+      state.ws.send(JSON.stringify({type:"event", data:d}));
+  };
+  pc.ontrack = e => {
+    if (e.track.kind === "video"){
+      $("video").srcObject = new MediaStream([e.track]);
+      $("mask").style.display = "none";
+      tryPlay();
+    } else if (e.track.kind === "audio"){
+      captureRemoteAudio(new MediaStream([e.track]));
+    }
+  };
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await waitIce(pc);
+  const r = await fetch("/api/duplex/sdp?sid=" + encodeURIComponent(state.sid||""), {method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({sdp: pc.localDescription.sdp})});
+  if (!r.ok){
+    let msg = ""; try{ msg = (await r.json()).detail || ""; }catch(_){}
+    throw new Error(msg || ("SDP 交换失败 HTTP " + r.status));
+  }
+  const {sdp} = await r.json();
+  await pc.setRemoteDescription({type:"answer", sdp});
+  chatLine("sys", "—— GPT 网关已接通(WebRTC) ——");
+}
+function captureRemoteAudio(stream){
+  // 她的音频: 抓成 PCM 24k 回传服务器喂 Vidu; gain=0 不在本地外放(只从视频听)
+  const ac = new AudioContext({sampleRate:24000});
+  state.remoteAc = ac;
+  // 手机: ontrack 回调里建 context 没有手势, iOS 上多半 suspended → 全局点击兜底
+  if (ac.state === "suspended") ac.resume().catch(()=>{});
+  const src = ac.createMediaStreamSource(stream);
+  const sp = ac.createScriptProcessor(4096, 1, 1);
+  sp.onaudioprocess = e => {
+    const ch = e.inputBuffer.getChannelData(0);
+    const pcm = new Int16Array(ch.length);
+    for (let i=0;i<ch.length;i++){ const v=Math.max(-1,Math.min(1,ch[i])); pcm[i]=v<0?v*32768:v*32767; }
+    feedPcm(pcm, 24000);
+  };
+  const sink = ac.createGain(); sink.gain.value = 0;
+  src.connect(sp); sp.connect(sink); sink.connect(ac.destination);
+  state.remoteNode = sp;
+}
+function setMicUI(on){
+  state.micOn = on;
+  const live = !!(state.micStream && state.ac);
+  $("btnMic").textContent = !live ? "🎙 麦克风未开启" : (on ? "🎙 开麦中" : "🔇 已闭麦");
+  $("btnMic").className = (live && on) ? "mic-on" : "";
+  $("micHint").textContent = live ? (on ? "外放建议戴耳机, 免得她听到自己的声音" : "已闭麦(豆包侧静音), 再点恢复")
+                                  : "点此开启麦克风";
+}
+async function toggleMic(){
+  if (!state.micStream || !state.ac){
+    // 浏览器还没授权/没采集: 按一下 = 现在就去开
+    try{ await startMic(); state.micOn = true; }
+    catch(e){ toast("麦克风开启失败: " + e.message, true);
+      chatLine("warn", "❌ 麦克风不可用: " + e.message +
+        " — 请检查地址栏左侧的权限(允许麦克风), 或系统设置里是否禁用"); }
+    setMicUI(state.micOn);
+    if (state.ws && state.ws.readyState === 1) state.ws.send(JSON.stringify({type:"mic_on"}));
+    return;
+  }
+  const on = !state.micOn;
+  setMicUI(on);
+  if (state.engine === "gpt"){
+    // GPT: 直接关/开轨道(网关侧 VAD 自然停止识别)
+    state.micStream.getAudioTracks().forEach(t => { t.enabled = on; });
+    return;
+  }
+  if (state.ws && state.ws.readyState === 1)
+    state.ws.send(JSON.stringify({type: on ? "mic_on" : "mic_off"}));
+}
+$("btnMic").onclick = toggleMic;
+
+/* ── WS(事件下行 + 音频上行) ── */
+async function openWs(){
+  const {ticket} = await (await fetch("/api/duplex/ticket")).json();
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${location.host}/api/duplex/ws?ticket=${encodeURIComponent(ticket)}&sid=${encodeURIComponent(state.sid||"")}`);
+  ws.binaryType = "arraybuffer";
+  state.ws = ws;
+  ws.onopen = ()=>{ if (state.micOn) ws.send(JSON.stringify({type:"mic_on"})); };
+  ws.onmessage = e => {
+    if (typeof e.data !== "string") return;
+    let ev; try{ ev = JSON.parse(e.data); }catch(_){ return; }
+    if (ev.type === "asr_delta"){ /* 增量太小不逐条画, completed 统一画 */ }
+    else if (ev.type === "asr_done"){ chatLine("me", ev.text); }
+    else if (ev.type === "asr_type9"){ chatLine("sys", "🗣→🎬 已告知数字人: " + ev.text); }
+    else if (ev.type === "act_plan"){ chatLine("sys", "🎬 动作剧本(" + ev.actions.length + "): " + ev.actions.join(" → ")); }
+    else if (ev.type === "reply"){ chatLine("dh", ev.text); duckMusic(); }
+    else if (ev.type === "action"){ chatLine("sys", "🎬 " + ev.text); }
+    else if (ev.type === "fc_ack"){
+      // GPT 模式: 工具结果由页面代发回网关(DataChannel 在浏览器手里)
+      if (state.dc && state.dc.readyState === "open")
+        state.dc.send(JSON.stringify({type:"conversation.item.create",
+          items:[{type:"message", role:"tool", call_id: ev.call_id,
+                  content:[{type:"input_text", text:"done"}]}]}));
+    }
+    else if (ev.type === "listening"){ chatLine("sys", "🎙 …"); }
+    else if (ev.type === "music"){ onMusic(ev); }
+    else if (ev.type === "live"){ setPhase("live"); chatLine("sys", "—— 全双工已接通, 开始说话吧 ——"); }
+    else if (ev.type === "ended"){
+      setPhase("ended");
+      chatLine("sys", "—— 会话结束: " + (ev.detail || ev.reason || "") + " ——");
+      stopMic(); leaveRtc(); closeWs();
+    }
+    else if (ev.type === "error"){ chatLine("warn", "❌ " + ev.text); }
+    else if (ev.type === "warn"){ chatLine("warn", "⚠ " + ev.text); }
+  };
+  ws.onclose = ()=>{ if (state.ws === ws) state.ws = null; };
+}
+function closeWs(){
+  try{ state.ws?.close(); }catch(e){}
+  state.ws = null;
+  stopMusic();
+}
+
+/* ── 放歌(2026-12-04): 服务端选曲 → 这里直接播; 放歌期间 Vidu 收静音流 ── */
+function musicSend(cmd){
+  try{ state.ws && state.ws.readyState === 1 &&
+       state.ws.send(JSON.stringify({type:"music", cmd})); }catch(e){}
+}
+function stopMusic(){
+  if (duckTimer){ clearTimeout(duckTimer); duckTimer = null; }
+  if (state.audio){
+    try{ state.audio.pause(); state.audio.removeAttribute("src"); state.audio.volume = 1.0; }catch(e){}
+  }
+  const np = $("nowPlaying"); if (np) np.style.display = "none";
+}
+/* 音乐闪避(ducking): 她说话时压低音乐, 停止说话2秒后渐起 */
+let duckTimer = null;
+function duckMusic(){
+  const a = state.audio;
+  if (!a || !a.src) return;
+  a.volume = 0.18;
+  if (duckTimer) clearTimeout(duckTimer);
+  duckTimer = setTimeout(()=>{ if (state.audio) state.audio.volume = 1.0; }, 2000);
+}
+
+function onMusic(m){
+  if (m.cmd === "play"){
+    stopMusic();
+    if (!state.audio){
+      state.audio = new Audio();
+      state.audio.onended = ()=>{ musicSend("ended"); stopMusic(); };
+      state.audio.onerror = ()=>{ musicSend("error"); stopMusic(); };
+    }
+    state.audio.src = m.url + "?t=" + Date.now();
+    state.audio.play().catch(e=>{ toast("音乐播放失败: " + e.message, true); musicSend("error"); });
+    const np = $("nowPlaying");
+    $("npName").textContent = m.name || "";
+    np.style.display = "block";
+    chatLine("sys", "🎵 开始放歌: " + (m.name || ""));
+  } else if (m.cmd === "pause"){
+    state.audio && state.audio.pause();
+    chatLine("sys", "🎵 音乐暂停");
+  } else if (m.cmd === "resume"){
+    state.audio && state.audio.play().catch(()=>{});
+    chatLine("sys", "🎵 音乐继续");
+  } else if (m.cmd === "stop"){
+    if (state.audio && state.audio.src) chatLine("sys", "🎵 音乐停止");
+    stopMusic();
+  } else if (m.cmd === "empty"){
+    chatLine("warn", "⚠ 曲库为空: 服务器 music/ 目录还没有音频文件");
+  }
+}
+
+/* ── 开始 / 挂断 ── */
+$("btnStart").onclick = async ()=>{
+  state.micSentMs = 0;
+  setPhase("creating");
+  $("maskCap").textContent = "创建 Vidu 会话 + 语音链路…";
+  let r;
+  try{
+    r = await fetch("/api/duplex/start", {method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({engine: state.engine})});
+  }catch(e){ setPhase("idle"); $("maskCap").textContent = "网络错误: " + e.message; return; }
+  if (!r.ok){
+    let msg = ""; try{ msg = (await r.json()).detail || ""; }catch(_){}
+    setPhase("idle");
+    $("maskCap").textContent = "连线失败: " + msg;
+    toast(msg || ("HTTP " + r.status), true);
+    return;
+  }
+  const data = await r.json();
+  state.sid = data.sid || null;
+  await openWs();
+  try{ await startMic(); setMicUI(true); }
+  catch(e){
+    setMicUI(false);
+    chatLine("warn", "❌ 麦克风不可用: " + e.message + " (检查地址栏左侧麦克风权限)");
+    toast("麦克风不可用: " + e.message, true);
+    setPhase("idle");
+    return;
+  }
+  if (state.engine === "gpt"){
+    // GPT: 麦克风轨道已就绪 → WebRTC 直连网关(她的声音经 WS 回来喂 Vidu)
+    try{ await connectGpt(state.micStream); }
+    catch(e){
+      chatLine("warn", "❌ GPT 网关连接失败: " + e.message);
+      toast("GPT 网关连接失败: " + e.message, true);
+      setPhase("idle"); stopMic(); return;
+    }
+  }
+  const ok = await joinArtc(data.rtc || {});
+  if (ok){ setPhase("live"); chatLine("sys", "—— 已连线(" + state.engine + " · " + (state.sid||"") + " · 在线 " + (data.active||"?") + "/" + (data.max||"?") + ") ——"); }
+  else { chatLine("warn", "RTC 入会失败, 看不到画面; 可再点一次开始连线"); }
+};
+$("btnStop").onclick = async ()=>{
+  stopMic(); leaveRtc(); closeWs();
+  setPhase("idle");
+  $("mask").style.display = "flex";
+  $("maskCap").textContent = "已挂断。点「开始连线」再来一场。";
+  try{ if (state.sid) await fetch("/api/duplex/stop?sid=" + encodeURIComponent(state.sid), {method:"POST"}); }catch(e){}
+  state.sid = null;
+};
+$("sayInput").addEventListener("keydown", async e=>{
+  if (e.key !== "Enter") return;
+  if (state.engine === "gpt"){ toast("「让她直接说」仅豆包模式支持", true); return; }
+  const t = e.target.value.trim();
+  if (!t) return;
+  try{
+    const r = await fetch("/api/duplex/say?sid=" + encodeURIComponent(state.sid||""), {method:"POST",
+      headers:{"Content-Type":"application/json"}, body: JSON.stringify({text:t})});
+    if (!r.ok) throw new Error((await r.json()).detail || r.status);
+    chatLine("sys", "→ 让她说: " + t);
+    e.target.value = "";
+  }catch(err){ toast("发送失败: " + err.message, true); }
+});
+
+/* ── 启动 ── */
+/* 视频元数据到手 → 视频框锁定真实比例(手机竖屏完整显示不裁人; 桌面端无影响,
+   stageBox 在桌面由 flex 决定尺寸, aspect-ratio 只在手机媒体查询里生效) */
+(()=>{
+  const v = $("video"), box = $("stageBox");
+  v.addEventListener("loadedmetadata", ()=>{
+    if (v.videoWidth && v.videoHeight)
+      box.style.aspectRatio = v.videoWidth + " / " + v.videoHeight;
+  });
+})();
+/* 手机兜底: AudioContext 被系统挂起(iOS 锁屏/切后台/手势失效)时, 任意一次点击
+   或回到前台都尝试恢复 —— 麦克风采集和"她的声音"回流都靠它活着 */
+document.addEventListener("click", ()=>{
+  for (const c of [state.ac, state.remoteAc])
+    if (c && c.state === "suspended") c.resume().catch(()=>{});
+}, true);
+document.addEventListener("visibilitychange", ()=>{
+  if (document.visibilityState !== "visible") return;
+  for (const c of [state.ac, state.remoteAc])
+    if (c && c.state === "suspended") c.resume().catch(()=>{});
+});
+loadSettings();
+setPhase("idle");
+// 状态兜底轮询(页面 F5 / WS 断开时恢复显示) —— 只在已有本页会话(sid)时轮询
+setInterval(async ()=>{
+  if (state.phase === "live" || !state.sid) return;
+  try{
+    const r = await fetch("/api/duplex/status?sid=" + encodeURIComponent(state.sid));
+    if (r.status === 404){        // 会话已不存在(服务重启/被清) → 回到未连线
+      state.sid = null;
+      if (state.phase === "creating") setPhase("idle");
+      return;
+    }
+    const s = await r.json();
+    if (s.phase === "live" && state.phase !== "live"){
+      setPhase("live"); $("mask").style.display = "none";
+      await openWs();
+      try{ await startMic(); setMicUI(true); }catch(e){ chatLine("warn", "麦克风不可用: " + e.message); }
+    } else if ((s.phase === "idle" || s.phase === "ended") && state.phase === "creating"){
+      setPhase(s.phase);
+      $("maskCap").textContent = "会话未就绪: " + (s.error || s.phase);
+    }
+  }catch(e){}
+}, 2000);
+</script>
+</body>
+</html>
