@@ -593,7 +593,7 @@ function captureRemoteAudio(stream){
   // 手机: ontrack 回调里建 context 没有手势, iOS 上多半 suspended → 全局点击兜底
   if (ac.state === "suspended") ac.resume().catch(()=>{});
   const src = ac.createMediaStreamSource(stream);
-  const sp = ac.createScriptProcessor(4096, 1, 1);
+  const sp = ac.createScriptProcessor(2048, 1, 1);
   sp.onaudioprocess = e => {
     const ch = e.inputBuffer.getChannelData(0);
     const pcm = new Int16Array(ch.length);
