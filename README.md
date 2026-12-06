@@ -274,6 +274,13 @@ flowchart TD
 
 同一套桥和 Vidu 链路，语音引擎换成 gpt-live-1.1 WebRTC（级联式）：浏览器 DataChannel 直连网关，桥经浏览器回流拿她的音频再喂 Vidu，所以需要句首抖动缓冲；工具结果由页面代发（`fc_ack`）；动作出原 recaption 导演（`director.enabled`），没有豆包的 FC 主动作路径。TTS 无情绪参数，语气全靠人设里"句尾语气词+标点"的写法约束（见 `persona/example.md` 的 gpt 专用提醒块）。
 
+**人设注入（官方 API 实测，2026-12-06）**：gpt-live 的官方文档在 `developers.openai.com/api/docs/guides/`（页面 URL 加 `.md` 可取 Markdown 版，经服务器代理可达）。关键结论：
+
+- 创建会话时 `session.instructions` 就是人设字段（上限 16,384 tokens），桥在 `POST /v1/live/sessions` 时注入，`session.started` 事件会回显确认（端到端实测：她以 Samantha 口吻自我介绍并感知场景）。
+- 双保险：桥把人设文本随 `/api/duplex/sdp` 响应下发给浏览器；若 `session.started` 回显的 instructions 为空（偶发丢弃），浏览器在 DataChannel 上用 `session.instructions.append` 补注——`delegation_id` 必填但 session 级上下文传 `null`（官方文档 "Use `null` for session-wide context"），单条 `content` ≤500 tokens 需分块，PINEAPPLE 标记实验证实生效。
+- DC 客户端事件白名单（服务端报错枚举）：`session.update`、`session.input_audio.mute/unmute`、`session.output_audio.fixture.play`、`session.instructions.append`、`session.thinking.append`、`session.commentary.append`、`decision.create`、`decision.item.create/delete`、`response.item.create`、`response.create`、`transport.dtmf.send`、`session.close`。注意 `session.input_audio.append` 不在 WebRTC DC 白名单（音频只走媒体轨道）。
+- `session.tools` 仍被拒收（HTTP 400 unknown_parameter）→ gpt 引擎无 FC 动作，人设/工具规则里的动作段不注入。
+
 ## 目录
 
 ```
