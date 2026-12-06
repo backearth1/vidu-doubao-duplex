@@ -136,6 +136,57 @@ flowchart TD
 - 唱歌模式加了一道**黑名单**（`_SONG_BAN_PAT`）：捂嘴/掩嘴/偷笑/话筒类动作在唱歌期间被过滤——唱着歌捂嘴看会很怪。
 - 动作队列随语音铺：回复长动作就多，语音停队列自然停摆，不需要显式清队。
 
+#### 4.1 豆包 FC 动作 vs gpt 导演动作：两条完全不同的链路
+
+**豆包：语音模型自己边说边调工具（FC 直发，不排队）**
+
+```mermaid
+flowchart TD
+    S["豆包语音模型生成回复<br/>(音频delta与工具调用在同一WS交织流出)"] --> A{"模型自己判断:<br/>这里该配动作吗?"}
+    A -- "是" --> B["下发 response.function_call_arguments.done<br/>(call_id + 动作描述10~30字)"]
+    B --> C["_handle_fc 立即执行"]
+    C --> D{"护栏: 字数2~40?<br/>本轮 _acts_fired < max_per_reply(2)?"}
+    D -- "通过" --> E["sig.send_input_text(描述)<br/>= type9 直发 Vidu, 零排队"]
+    E --> F["前端广播 action 事件"]
+    E --> G["_arm_reset 安排动作复位"]
+    E --> H["工具结果 done 回传<br/>(她知道动作已做)"]
+    D -- "超限" --> X["丢弃"]
+    A -- "否" --> I["只说话不发动作"]
+    Z["计数器在每轮开口<br/>(response.output_audio.started)清零"] -.-> D
+```
+
+时序：FC 事件在用户说完后约 **1s** 到达——与语音首包延迟几乎相同，所以体感上"动作和开口同时出现"；长回复中模型可在句中再次调用（上限 2/轮），动作落在语义对应的位置。
+
+**gpt：独立 recaption 导演模型看"用户说了什么"推理动作剧本（排队按节拍发）**
+
+```mermaid
+flowchart TD
+    U["用户说话<br/>(网关ASR → DataChannel → 浏览器中继回桥)"] --> T["transcript completed<br/>到达桥"]
+    T --> G{"action.director.enabled?"}
+    G -- "true" --> R["recaption 导演 LLM 流式推理<br/>(默认 recaption3.1-turbo, 独立文本模型)<br/>输入 = 用户的话 + 人设摘要 + 她上轮回复"]
+    R --> P["边流边解析: 1~4 个动作描述<br/>第一个不等数组流完先入队"]
+    P --> Q["动作队列 _act_queue"]
+    Q --> F2["_feeder 按 act_gap 节拍逐个 type9"]
+    G -- "false (当前配置)" --> N["常规对话动作关闭<br/>只剩闲置池/倾听池氛围动作"]
+    BR["用户打断"] -. "act_gen+1, 迟到的剧本作废" .-> R
+```
+
+**关键区别一览**
+
+| 维度 | 豆包 FC | gpt 导演（recaption） |
+|---|---|---|
+| 谁决定动作 | 语音模型自己（生成回复时顺手调工具） | 独立文本模型（看用户的话推理） |
+| 动作对齐对象 | **她说的内容**（说到哪配到哪，句中可插） | **用户说的话**（这轮该有什么反应） |
+| 额外模型依赖 | 无（零额外调用/费用） | 多一路 recaption LLM（+费用+延迟） |
+| 下发方式 | 事件到达即直发，**不排队** | 入 `_act_queue`，feeder 按 act_gap 节拍 |
+| 首动作延迟 | ~1s ≈ 语音首包，**与开口同步** | recaption 首动作 ~1.3~1.6s + 队列节拍，**晚于开口** |
+| 每轮数量 | max_per_reply（默认 2） | 1~4 个（max_actions 可配） |
+| 中断处理 | gen 机制作废旧音频队列 | act_gen+1 作废整份剧本流 |
+| 工具结果回传 | 需要（conversation.item.create） | 无工具概念 |
+| 为什么这样做 | 豆包协议原生支持 FC，模型有"言行一体"的语义 | gpt 代理网关**不收 session.tools**（2026-11-26 实测），语音模型无法 FC，只能桥外挂导演 |
+
+> ⚠ 当前配置状态：`action_llm.fc_enabled=true`（豆包 FC 生效）、`action.director.enabled=false`（豆包/gpt 的快路径+recaption 都关）。即豆包动作全靠 FC；**gpt 目前常规对话没有动作**，若要启用把 `action.director.enabled` 改回 true——注意这是全局开关，会同时恢复豆包的快路径（与 FC 并存不冲突）。两条链路共享底座的氛围动作池（闲置池 12s/个、放歌倾听池 6s/个），唱歌动作池仅豆包有。
+
 ### 5. 音乐播放（play_music FC 全流程）
 
 "放歌/来首歌"由**模型自主调用 play_music 工具**触发（歌名经工具结果回到她嘴里，她答应时能自然报歌名）：
