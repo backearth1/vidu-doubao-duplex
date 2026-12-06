@@ -17,16 +17,165 @@ Vidu 数字人 × 豆包（火山引擎）语音全双工实时对话方案：�
                                    └─────────────────────────────┘
 ```
 
-核心在 `src/duplex.py`，要点：
+核心在 `src/duplex.py`。下面按链路逐段拆解豆包（doubao）与 Vidu 的交互逻辑，流程图与代码一一对应。
 
-- **全双工会话**：`wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue`，上行 pcm/16000，下行 pcm_s16le/24000；`_feeder` 按 48 字节/毫秒 定速推给 Vidu 组件，保证音画同步。
-- **拟声词/语气声**：豆包全双工原生支持（哈哈哈哈、唉——、倒吸气等），由人设提示词引导，无需外挂 TTS（参考 `persona/example.md` 的【语气要演出来】一节）。
-- **模型原生 Function Calling 做动作**：`perform_action` 工具（描述→type9 动作），不额外挂导演模型；`play_music` 工具点播曲库。
-- **唱歌模式**：用户说"唱一首/来首歌"自动识别进入 song mode——唱时不调 play_music、禁手部遮嘴类动作；点歌时若正在放歌会先停掉。
-- **边放歌边聊**：feeder 检测到当前队列有真实音频（歌声）就喂真音频，否则补静音，实现播放音乐过程中照常对话。
-- **前台压音量（ducking）**：她接话时前端自动把 `<audio>` 音量压到 0.18，2 秒后恢复。
-- **防抢话**：放歌前等她 ACK 说完——"开口过 + 连续安静 `music.quiet_s` 秒"才 kick 音乐。
-- **脚本播报**：`speech_text_buffer.append/commit`（tts_type chat_tts_text）只出音频不出文本事件。
+---
+
+## 豆包全双工 × Vidu 交互逻辑详解
+
+### 1. 会话建立与常驻链路
+
+一次连线拉起两条独立长连接，桥（bridge）是两者唯一的交汇点：
+
+```mermaid
+sequenceDiagram
+    participant B as 浏览器(duplex.html)
+    participant G as 桥 bridge.py
+    participant D as 豆包全双工WS<br/>(openspeech.bytedance.com)
+    participant V as Vidu组件WS+信令
+
+    B->>G: 1. GET /api/duplex/ticket (Basic Auth)
+    G->>D: 2. WS session.create<br/>(model/音色/instructions/tools)
+    D-->>G: session.created
+    G->>V: 3. 创建 Vidu 组件会话 + 信令WS
+    B->>V: 4. ARTC 拉流(画面+口型音频)
+    B->>G: 5. WS 接入 /ws/duplex/{sid}<br/>(上行麦克风PCM 16k)
+    loop 常驻喂流 _feeder
+        G->>V: PCM s16le/24k, 100ms帧, 48B/ms 配速<br/>(语音/静音帧)
+    end
+    V-->>B: 渲染后的数字人 → ARTC
+```
+
+- **豆包 WS** 只负责"听懂+想+说"：上行用户麦克风 PCM(16k)，下行她的回复音频(24k)、文本、ASR、工具调用事件。
+- **Vidu 组件 WS** 只负责"演"：桥把她的音频以 48B/ms 定速喂进去（`_feeder` 是唯一喂流者），Vidu 做口型同步并渲染动作(type9)，经 ARTC 推给浏览器。
+- 她的**语音走 ARTC**，**音乐走前端 `<audio>`** —— 两条声道天然并存，这是"边放歌边聊天"的基础。
+
+### 2. 一轮对话的完整事件流
+
+```mermaid
+sequenceDiagram
+    participant U as 用户(浏览器麦)
+    participant G as 桥
+    participant D as 豆包
+    participant V as Vidu
+
+    U->>D: 麦克风PCM(浏览器→桥→豆包 input_audio_buffer.append)
+    D-->>G: input_audio_transcription.started
+    G->>V: type7 interrupt(冲掉Vidu残余音频)
+    D-->>G: transcription.delta (字幕)
+    D-->>G: transcription.completed(用户话收尾)
+    G->>G: ★ _asr_to_vidu: 动作/音乐/唱歌调度(见§3)
+
+    rect rgb(235,245,255)
+    Note over D,V: 她回复(同一时刻并行发生)
+    D-->>G: response.output_audio.delta
+    G->>G: 入队 _aq(带代次gen)
+    G->>V: _feeder 按48B/ms喂 Vidu(口型)
+    V-->>U: ARTC 画面+声音
+    D-->>G: output_text.delta/done
+    G-->>U: reply 事件(前端字幕+压音乐音量)
+    D-->>G: function_call_arguments.done(工具调用)
+    G->>G: _handle_fc 执行工具
+    G->>D: conversation.item.create(role=tool)<br/>工具结果回传(她由此"知道"歌名等)
+    end
+```
+
+关键点：
+- **代次（gen）机制**：每次打断 `_gen+1`，旧代音频在队列里被整体丢弃——用户随时插话，她立刻闭嘴。
+- **句首抖动缓冲**（仅 gpt 引擎）：gpt 音频从浏览器实时滴灌回流没有余粮，她开口时先攒 400ms 再喂，防 Vidu 断粮卡顿；豆包批量到货自带余粮，不启用。
+
+### 3. 用户说完一句话后：调度决策（`_asr_to_vidu`）
+
+ASR 收尾文本按**固定优先级**过四道关卡：
+
+```mermaid
+flowchart TD
+    A[ASR completed 文本] --> M{⓪ 放歌控制?<br/>暂停/继续/停止}
+    M -- 是 --> M1[直接控制音乐<br/>不经过模型/不出动作]
+    M -- 否 --> S{② 唱歌检测<br/>song_pattern 命中?<br/>如 唱一首/会唱吗/点歌}
+    S -- 是 --> S1[正在放歌? 先 _music_stop]
+    S1 --> S2[song_pending=true<br/>+ 定场动作: 坐直清嗓子准备唱]
+    S -- 否 --> F{① 关键词快路径<br/>fast_rules 命中?<br/>受 director.enabled 管}
+    F -- 是 --> F1[单动作直发 type9, 0ms]
+    F -- 否 --> I[交给豆包模型自己决定:<br/>回复语音/文本 + 按需调 FC 工具]
+```
+
+> 优先级说明：⓪ 放歌控制和 ② 唱歌检测**永远生效**（`director.enabled` 只关 ① 快路径/原 recaption 导演——豆包方案下已关闭，动作全由模型 FC 出，见 §4）。
+
+### 4. 动作驱动（四条路径，统一 type9 下发）
+
+所有动作最终都是桥向 Vidu 信令发 `send_input_text(动作描述)`（type9），Vidu 在数字人身上渲染：
+
+```mermaid
+flowchart TD
+    subgraph P1[路径1: 模型FC主动作·豆包方案]
+        A1[豆包模型对话中自主调用<br/>perform_action(description)] --> A2[护栏: 2≤字数≤40<br/>每轮上限 max_per_reply=2]
+        A2 --> A3[工具结果 done 回传<br/>模型知道动作已做]
+    end
+    subgraph P2[路径2: 关键词快路径]
+        B1[ASR文本命中 fast_rules<br/>如 比心/跳舞/打招呼] --> B2[绕过模型直发, 0ms]
+    end
+    subgraph P3[路径3: 节拍池·由_feeder按帧驱动]
+        C1{当前状态?}
+        C1 -- 唱歌中 --> C2[唱歌池: base_pool律动为主<br/>每spice_every个插spice_pool投入动作]
+        C1 -- 放歌·倾听中 --> C3[倾听池: 摇摆/打拍子/闭眼享受<br/>她没出声才发]
+        C1 -- 空闲 --> C4[闲置池: avatar.idle.pool<br/>随机小动作]
+    end
+    subgraph P4[路径4: 唱歌定场]
+        D1[点歌瞬间(还没开口)] --> D2[坐直身体清嗓子<br/>压住Vidu自由发挥的捂嘴笑]
+    end
+    P1 & P2 & P3 & P4 --> T[动作队列 _act_queue<br/>按 act_gap 节拍逐个下发] --> X[type9 → Vidu]
+```
+
+- 唱歌模式加了一道**黑名单**（`_SONG_BAN_PAT`）：捂嘴/掩嘴/偷笑/话筒类动作在唱歌期间被过滤——唱着歌捂嘴看会很怪。
+- 动作队列随语音铺：回复长动作就多，语音停队列自然停摆，不需要显式清队。
+
+### 5. 音乐播放（play_music FC 全流程）
+
+"放歌/来首歌"由**模型自主调用 play_music 工具**触发（歌名经工具结果回到她嘴里，她答应时能自然报歌名）：
+
+```mermaid
+flowchart TD
+    A[用户: 放首歌/来点音乐] --> B[豆包调用 FC play_music]
+    B --> C{护栏: 正在点歌/唱歌语境?}
+    C -- 是 --> C1[拒绝: 返回工具结果纠正<br/>观众要你亲口唱, 直接开口]
+    C -- 否 --> D[曲库轮换选下一首<br/>pending=true; 换曲则旧歌先停]
+    D --> E[歌名双保险:<br/>①工具结果回传 ②写入instructions]
+    E --> F[_music_kick 等她答应说完<br/>判定=开口过+连续安静quiet_s秒<br/>3秒没接话直接放/上限15秒]
+    F --> G[+0.5s尾音 → playing=true<br/>gen+1清空残余语音队列]
+    G --> H[广播 music play → 前端audio起播 /music/...]
+    H --> I[feeder切音乐模式:<br/>她插话→喂真音频口型照动<br/>她不说→喂静音帧保直播节奏]
+
+    H --> J[播放中控制]
+    J -- 下一首 --> B
+    J -- 暂停/继续 --> K[纯前端音量控制]
+    J -- 别放了/停止 --> L[_music_stop+清instructions状态]
+    J -- 点歌要她唱 --> M[先_music_stop再进唱歌模式]
+```
+
+配套行为：
+- **前台 ducking**：她放歌期间接话，前端把 `<audio>` 音量压到 0.18，2 秒无新话恢复 1.0——人声不被音乐盖住。
+- **放歌不停歌**：播放期间聊别的内容**不会**停歌（旧版"有新对话即停"已移除），只有显式控制指令和"点歌"才停。
+- **异步防抢话**：`_music_kick` 用"开口过 + 连续安静"判定她说完，不能用"任一停顿"——豆包句间有微停顿，旧逻辑会把后半句话拦腰斩断。
+
+### 6. 唱歌模式（她亲口唱，不经曲库）
+
+```mermaid
+flowchart TD
+    A[点歌: song_pattern命中] --> B[放歌中?先停歌]
+    B --> C[定场动作: 坐直清嗓子]
+    C --> D[豆包直接开口唱<br/>音频走正常回复链路→口型]
+    D --> E[speaking=true → song_mode=true]
+    E --> F[_feeder按慢节拍act_gap_song下发动作:<br/>base_pool律动 + spice_pool投入]
+    F --> G{8秒没有新句?}
+    G -- 是 --> H[歌唱完了: song_mode=false]
+    G -- 否 --> F
+    E -.全程.-> X[_SONG_BAN_PAT过滤捂嘴类动作<br/>play_music FC被拒绝]
+```
+
+### 7. gpt 引擎的差异点
+
+同一套桥和 Vidu 链路，语音引擎换成 gpt-live-1.1 WebRTC（级联式）：浏览器 DataChannel 直连网关，桥经浏览器回流拿她的音频再喂 Vidu，所以需要句首抖动缓冲；工具结果由页面代发（`fc_ack`）；动作出原 recaption 导演（`director.enabled`），没有豆包的 FC 主动作路径。TTS 无情绪参数，语气全靠人设里"句尾语气词+标点"的写法约束（见 `persona/example.md` 的 gpt 专用提醒块）。
 
 ## 目录
 
