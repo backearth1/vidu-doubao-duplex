@@ -32,6 +32,7 @@ _ENV_SECRETS: dict[tuple, str] = {
     ("cos", "secret_key"): "COS_SECRET_KEY",
     ("duplex", "api_key"): "DUPLEX_API_KEY",
     ("gptlive", "api_key"): "GPTLIVE_API_KEY",
+    ("qwenlive", "api_key"): "QWENLIVE_API_KEY",
     ("bridge", "password"): "BRIDGE_PASSWORD",
     ("bridge", "auth"): "BRIDGE_AUTH",           # "用户名:密码" 整体校验(优先于 password)
     ("rtc", "artc", "app_key"): "ARTC_APP_KEY",
@@ -206,4 +207,11 @@ def public() -> dict:
         del gpt["api_key"]
     else:
         gpt["api_key_set"] = False
+    qw = conf.get("qwenlive") or {}
+    if qw.get("api_key"):
+        qw["api_key_masked"] = mask(qw["api_key"])
+        qw["api_key_set"] = True
+        del qw["api_key"]
+    else:
+        qw["api_key_set"] = False
     return conf

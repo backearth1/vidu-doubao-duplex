@@ -281,6 +281,17 @@ flowchart TD
 - DC 客户端事件白名单（服务端报错枚举）：`session.update`、`session.input_audio.mute/unmute`、`session.output_audio.fixture.play`、`session.instructions.append`、`session.thinking.append`、`session.commentary.append`、`decision.create`、`decision.item.create/delete`、`response.item.create`、`response.create`、`transport.dtmf.send`、`session.close`。注意 `session.input_audio.append` 不在 WebRTC DC 白名单（音频只走媒体轨道）。
 - `session.tools` 仍被拒收（HTTP 400 unknown_parameter）→ gpt 引擎无 FC 动作，人设/工具规则里的动作段不注入。
 
+### 8. qwen 引擎（阿里云百炼 Qwen-Omni-Realtime，2026-12-14 新增）
+
+第三个引擎 `qwen`（页面「Qwen (qwen-omni)」按钮），复用 gpt 引擎的"浏览器 WebRTC 直连 + 桥代理 SDP + 音频回流 feeder"骨架。官方文档：`help.aliyun.com/zh/model-studio/realtime`（页面加 `.md` 可取 Markdown）。
+
+- **信令**：一步式 `POST https://{workspace}.{region}.maas.aliyuncs.com/api/v1/webrtc/realtime?model=xx`，请求体 = Offer SDP（`application/sdp`），响应 = Answer SDP（200 纯文本）。海外=新加坡 `ap-southeast-1`，Key 与北京不通用；URL 里要拼业务空间 ID。
+- **事件通道**：客户端自建 DataChannel 只用于触发协商，服务端事件走固定 `txt` 通道；**收到 txt 首条消息后再发 `session.update`**（人设/音色/`turn_detection`/`tools`/`input_audio_transcription` 配置由桥随 SDP 响应带回页面）。
+- **原生 Function Calling**：`session.tools` 用嵌套结构 `{"type":"function","function":{...}}`；`perform_action`（动作→Vidu type9）与 `play_music` 都可用，与豆包同套工具。工具结果 `conversation.item.create`（`item.type:"function_call_output"`）后**必须显式 `response.create` 续答**。`response.function_call_arguments.done` 取 `call_id`，`response.output_item.done` 兜底（arguments 有空参中间态，代码按 call_id/item_id 去重）。
+- **用户语音转写**：`session.input_audio_transcription: {"model":"qwen3-asr-flash-realtime"}` 启用；`…transcription.delta` 的 `text`=已确认前缀（累计快照）+`stash`=待确认尾巴（与 gpt-live 的纯增量不同，代码分别处理）。
+- **打断/生命周期**：`input_audio_buffer.speech_started`→打断清帧；WebRTC 音频走 RTP 无 `output_audio_buffer.started` → 用 `response.created`/`response.done` 标记说话开始/结束（唱歌动作池依赖）。
+- 人设：`persona/qwen.md`（缺省回落 girlfriend.md）；音色默认 Tina。
+
 ## 目录
 
 ```

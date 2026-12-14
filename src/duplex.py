@@ -90,6 +90,8 @@ class DuplexSession:
         self.started_at = 0.0
         self.user_text = ""            # 最近一句用户 ASR
         self._asr_cur = ""             # 当前句 ASR 缓冲(收尾即清, 防跨句累计)
+        self._qwen_asr_base = ""       # qwen 转写累计快照基线(text+stash 增量用)
+        self._fc_seen: set = set()     # gpt/qwen FC 去重(call_id/item_id/指纹)
         self._asr_t9_last = ""         # 最近一次发给 Vidu type9 的 ASR 文本(去重)
         self._asr_t9_ts = 0.0
         self._act_queue: list = []     # 动作导演排的待发动作队列(随语音节拍逐个 type9)
@@ -144,8 +146,14 @@ class DuplexSession:
         txt = str(c.get("instructions") or "").strip()
         if not txt:
             # 2026-12-06: gpt 引擎用 persona/samantha.md(电影《Her》的 Samantha 口吻);
-            # 豆包维持 girlfriend.md(小玖)。samantha.md 缺失时回落 girlfriend.md。
-            pf = ROOT / "persona" / ("samantha.md" if engine == "gpt" else "girlfriend.md")
+            # 豆包维持 girlfriend.md(小玖)。2026-12-14: qwen 引擎用 qwen.md(缺省回落
+            # girlfriend.md); samantha.md 缺失时也回落 girlfriend.md。
+            name = "girlfriend.md"
+            if engine == "gpt":
+                name = "samantha.md"
+            elif engine == "qwen":
+                name = "qwen.md"
+            pf = ROOT / "persona" / name
             if not pf.exists():
                 pf = ROOT / "persona" / "girlfriend.md"
             try:
@@ -628,7 +636,9 @@ class DuplexSession:
         # 2026-12-04: play_music(豆包专属放歌) + perform_action(动作 FC, 开关
         # action_llm.fc_enabled, 默认关)。perform_action 的处理在 _handle_fc
         # 的 legacy 分支: 参数是动作描述 → 直接 type9 下发。
-        if self.engine != "doubao":
+        # 2026-12-14: qwen 原生支持 FC(官方 session.tools) → 与豆包同套工具;
+        # qwen 用嵌套 function 结构, 转换见 _tools_qwen()。
+        if self.engine not in ("doubao", "qwen"):
             return []
         tools: list = []
         if self._actions_on():
@@ -721,7 +731,7 @@ class DuplexSession:
     async def on_browser_audio(self, data: bytes) -> None:
         """浏览器上行音频:
         · doubao 模式 = 麦克风 16k → 转发给豆包(input_audio_buffer.append)
-        · gpt    模式 = 网关回传的"她的声音" 24k → 直接进 Vidu 喂流队列
+        · gpt/qwen 模式 = 网关回传的"她的声音" 24k → 直接进 Vidu 喂流队列
           (麦克风走 WebRTC 直达网关, 不经过服务器)"""
         if not data:
             return
@@ -729,7 +739,7 @@ class DuplexSession:
         self._in_bytes += len(data)
         if self.phase != "live":
             return
-        if self.engine == "gpt":
+        if self.engine in ("gpt", "qwen"):
             try:
                 self._aq.put_nowait((self._gen, data))
             except asyncio.QueueFull:
@@ -744,9 +754,71 @@ class DuplexSession:
         except Exception as e:
             _log(f"⚠ 音频上行失败: {type(e).__name__}: {e}")
 
-    # ---------- GPT WebRTC(gpt-live-1.1) ----------
+    # ---------- GPT WebRTC(gpt-live-1.1) / Qwen WebRTC(qwen-omni-realtime) ----------
 
     async def sdp_exchange(self, offer_sdp: str) -> str:
+        """浏览器 offer → answer。Key 只在服务器, 不进浏览器。"""
+        if self.engine == "qwen":
+            return await self._qwen_exchange(offer_sdp)
+        return await self._gpt_exchange(offer_sdp)
+
+    def _tools_qwen(self) -> list:
+        """qwen 的 FC 工具定义: 官方 schema 是嵌套结构
+        {"type":"function","function":{name,description,parameters}}
+        (与豆包的平铺 {type,name,description,parameters} 不同, 见 client-events 文档)。"""
+        out = []
+        for t in self._tools():
+            out.append({"type": "function", "function": {
+                "name": t.get("name") or "",
+                "description": t.get("description") or "",
+                "parameters": t.get("parameters") or {"type": "object", "properties": {}}}})
+        return out
+
+    async def _qwen_exchange(self, offer_sdp: str) -> str:
+        """阿里云百炼 Qwen-Omni-Realtime(海外=新加坡 ap-southeast-1):
+        一步式 POST https://{workspace}.{region}.maas.aliyuncs.com/api/v1/webrtc/realtime
+        ?model=xx, 请求体=offer SDP(application/sdp), 响应=answer SDP(200 纯文本)。
+        会话参数(人设/音色/VAD/工具/用户语音转写)由浏览器在收到服务端 "txt"
+        DataChannel 首条消息后经 session.update 下发 —— 配置文本经
+        /api/duplex/sdp 响应带回页面, key/人设不落浏览器之外的缓存。"""
+        import httpx
+        q = appconf.load().get("qwenlive") or {}
+        ws_id = str(q.get("workspace") or "").strip()
+        key = str(q.get("api_key") or "").strip()
+        if not key or not ws_id:
+            raise RuntimeError("未配置 qwenlive.api_key / qwenlive.workspace")
+        region = str(q.get("region") or "ap-southeast-1").strip()
+        model = str(q.get("model") or "qwen3.8-omni-flash-realtime").strip()
+        voice = str(q.get("voice") or "Tina").strip()
+        px = str(q.get("proxy") or "").strip()
+        url = f"https://{ws_id}.{region}.maas.aliyuncs.com/api/v1/webrtc/realtime"
+        ckw = {"proxy": px} if px else {}
+        async with httpx.AsyncClient(timeout=30.0, **ckw) as cli:
+            r = await cli.post(url, params={"model": model}, content=offer_sdp,
+                               headers={"Authorization": f"Bearer {key}",
+                                        "Content-Type": "application/sdp"})
+        if r.status_code >= 400:
+            raise RuntimeError(f"qwen WebRTC 信令失败 HTTP {r.status_code}: {r.text[:300]}")
+        answer = (r.text or "").strip()
+        if "v=0" not in answer:
+            raise RuntimeError(f"qwen 响应不是 answer SDP: {answer[:150]}")
+        # 交给浏览器的 session.update 配置(在 /api/duplex/sdp 响应里带回)
+        self.qwen_cfg = {
+            "instructions": self._instructions("qwen"),
+            "tools": self._tools_qwen(),
+            "voice": voice,
+            # server_vad: WebRTC 只支持 VAD 模式; semantic_vad_ec 更易打断, 先用
+            # 官方示例参数, 效果不对再换 {"type":"semantic_vad_ec"}
+            "turn_detection": {"type": "server_vad", "threshold": 0.5,
+                               "silence_duration_ms": 800},
+            # 用户语音转写(音乐控制/点歌/导演全靠它): 固定 qwen3-asr-flash-realtime
+            "input_audio_transcription": {"model": "qwen3-asr-flash-realtime"},
+        }
+        _log(f"🤝 qwen-omni SDP 交换完成 model={model} voice={voice} "
+             f"tools={[t['function']['name'] for t in self.qwen_cfg['tools']]}")
+        return answer
+
+    async def _gpt_exchange(self, offer_sdp: str) -> str:
         """浏览器 offer → answer。Key 只在服务器, 不进浏览器。
         人设/音色/采样参数在这里注入 session。按 base_url 自动识别后端:
         · 官方 OpenAI(api.openai.com): ①POST /v1/realtime/sessions(session 配置)
@@ -861,6 +933,8 @@ class DuplexSession:
             self._act_gen += 1         # 迟到的 LLM 动作流不许再入队
             self._song_pending = False
             self._song_mode = False    # 唱歌被打断, 退出唱歌模式
+            self._fc_seen.clear()      # 新一轮: FC 去重表清零
+            self._qwen_asr_base = ""   # qwen 转写快照基线清零
             await self._flush_feed()
             if self.sig is not None and self.phase == "live":
                 try:
@@ -868,7 +942,10 @@ class DuplexSession:
                 except Exception:
                     pass
             await self._broadcast({"type": "listening"})
-        elif t == "output_audio_buffer.started" or t == "response.output_audio.started":
+        elif t == "output_audio_buffer.started" or t == "response.output_audio.started" \
+                or t == "response.created":
+            # qwen: WebRTC 音频走 RTP 轨道, 没有 buffer.started → 用 response.created
+            # 标记"她开口"(同时承担唱歌模式触发)
             self.speaking = True
             self._acts_fired = 0
             self._speaking_off_ts = 0.0
@@ -876,9 +953,12 @@ class DuplexSession:
                 self._song_mode = True     # 点过歌, 这一轮开口就是唱
                 self._song_since_spice = 0
                 _log("🎤 她开口 → 唱歌动作池启动(4s/个, 律动+特色)")
-        elif t == "output_audio_buffer.stopped" or t == "response.output_audio.done":
+        elif t == "output_audio_buffer.stopped" or t == "response.output_audio.done" \
+                or t == "response.done":
             self.speaking = False
             self._speaking_off_ts = time.time()   # 不清 song_mode: 唱歌可能还没完(见 feeder)
+            if t == "response.done":              # 兼容原有用量记录
+                self.usage = data.get("usage") or self.usage
         elif t.endswith("output_text.delta") or "audio_transcript.delta" in t:
             self._on_reply_delta(data.get("delta") or "")
         elif t.endswith("output_text.done") or "audio_transcript.done" in t:
@@ -890,21 +970,39 @@ class DuplexSession:
             if self._reply_buf.strip():
                 self._emit_sentence(self._reply_buf)
                 self._reply_buf = ""
-        elif t == "response.function_call_arguments.done" or t.endswith("function_call_arguments.done"):
+        elif t.endswith("function_call_arguments.done") or (
+                t == "response.output_item.done"
+                and (data.get("item") or {}).get("type") == "function_call"):
+            # FC 工具调用。gpt-live 走 arguments.done; qwen 官方推荐从
+            # function_call_arguments.done 取 call_id, output_item.done 兜底
+            # (arguments 偶发空参中间态, 见 qwen FC 实测)。
+            if t == "response.output_item.done":
+                item = data.get("item") or {}
+                data = {"call_id": item.get("call_id"), "name": item.get("name"),
+                        "arguments": item.get("arguments"),
+                        "item_id": item.get("id") or data.get("item_id")}
             await self._handle_fc(data)
-        elif t == "session.input_transcript.delta":
-            # gpt-live 实测事件名: 用户语音识别流式增量。
-            # ⚠ 按句缓冲(2026-11-26 修"聊天记录累计重复"): _asr_cur 只装当前这一句,
-            #   距上个增量超过 2s 视为新句开头自动清零; 收尾广播 asr_done 后清空。
-            #   (旧实现往 user_text 里无限累计, 每次收尾把全部历史当一句广播 → 越聊越长)
-            d = str(data.get("delta") or data.get("text") or "")
-            if d:
-                now = time.time()
-                if now - self._asr_last_ts > 2.0:
+        elif t == "session.input_transcript.delta" or t.endswith("input_audio_transcription.delta"):
+            # 用户语音识别流式增量。两种事件形态:
+            # · gpt-live: session.input_transcript.delta, delta=纯增量
+            # · qwen: …input_audio_transcription.delta, text=已确认前缀(累计快照)+stash=待确认尾巴
+            if t.endswith("input_audio_transcription.delta"):
+                base = str(data.get("text") or "")
+                stash = str(data.get("stash") or "")
+                cur = (base + stash)[-500:]
+                prev = self._qwen_asr_base
+                d = cur[len(prev):] if cur.startswith(prev) else (stash or cur)
+                self._qwen_asr_base = cur
+            else:
+                d = str(data.get("delta") or data.get("text") or "")
+                if d and time.time() - self._asr_last_ts > 2.0:
                     self._asr_cur = ""
-                self._asr_last_ts = now
-                self._asr_cur = (self._asr_cur + d)[-500:]
-                self.user_text = self._asr_cur
+                if d:
+                    self._asr_last_ts = time.time()
+                    self._asr_cur = (self._asr_cur + d)[-500:]
+                cur = self._asr_cur
+            if d:
+                self.user_text = cur
                 await self._broadcast({"type": "asr_delta", "delta": d})
                 self._arm_idle_flush(True)
         elif t == "session.output_transcript.delta":
@@ -915,8 +1013,6 @@ class DuplexSession:
                 self._arm_idle_flush(False)
         elif t == "session.usage.updated":
             self.usage = data.get("usage") or data
-        elif t == "response.done":
-            self.usage = data.get("usage") or self.usage
         elif t == "error":
             err = data.get("error") or data
             msg = f"gpt-live 错误 {err.get('code', '')} {err.get('message', '')}".strip()
@@ -996,7 +1092,7 @@ class DuplexSession:
             conf = appconf.load()
             c = self._conf()
             eng = str((overrides or {}).get("engine") or "doubao").strip().lower()
-            if eng not in ("doubao", "gpt"):
+            if eng not in ("doubao", "gpt", "qwen"):
                 eng = "doubao"
             self.engine = eng
             if eng == "doubao" and not str(c.get("api_key") or "").strip():
@@ -1005,6 +1101,12 @@ class DuplexSession:
                 g = conf.get("gptlive") or {}
                 if not str(g.get("api_key") or "").strip():
                     raise RuntimeError("未配置 gptlive.api_key(GPT 实时语音网关的 Bearer Key)")
+            if eng == "qwen":
+                q = conf.get("qwenlive") or {}
+                miss = [k for k in ("api_key", "workspace") if not str(q.get(k) or "").strip()]
+                if miss:
+                    raise RuntimeError("未配置 qwenlive." + "/".join(miss) +
+                                       "(阿里云百炼新加坡地域的 API Key 与业务空间 ID, 设置抽屉可填)")
             vu.configure(conf.get("vidu") or {})
             ov = dict(overrides or {})
             if ov.get("voice"):
@@ -1243,9 +1345,9 @@ class DuplexSession:
                 continue          # 被打断甩掉的旧代音频
             if igen != gen:       # 新一代开始: 计时基准重置
                 gen, t0, played_ms = igen, loop.time(), 0
-            # ── 句首抖动缓冲(仅 gpt; duplex.jitter_ms=0 关闭) ──
+            # ── 句首抖动缓冲(gpt/qwen 浏览器回流引擎; duplex.jitter_ms=0 关闭) ──
             chunks = [pcm]
-            if self.engine == "gpt" and loop.time() - self._last_feed_ts > 1.5:
+            if self.engine in ("gpt", "qwen") and loop.time() - self._last_feed_ts > 1.5:
                 try:
                     pre_ms = int(float((appconf.load().get("duplex") or {}).get("jitter_ms", 400)))
                 except Exception:
@@ -1487,10 +1589,20 @@ class DuplexSession:
         """模型工具调用 → 执行 + 按 call_id 回传工具结果(协议要求)。
         2026-12-04: 动作 FC 已下线, 只服务 play_music(放歌);
         兼容两种事件形态: items[] 数组 / 顶层 call_id+name+arguments(豆包
-        response.function_call_arguments.done 实测形态)。"""
+        response.function_call_arguments.done 实测形态)。
+        2026-12-14: qwen arguments.done 与 output_item.done 可能都到 →
+        gpt/qwen 引擎按 call_id/item_id 去重(_fc_seen, speech_started 清零)。"""
         items = ev.get("items")
         if not items and (ev.get("call_id") or ev.get("name")):
             items = [ev]
+        if self.engine in ("gpt", "qwen") and items and not ev.get("items"):
+            it0 = items[0]
+            key = str(it0.get("call_id") or it0.get("item_id") or "")
+            if not key:                       # 无 ID 的异常形态: 按参数指纹兜底
+                key = "fp:" + str(it0.get("name")) + str(it0.get("arguments"))[:120]
+            if key in self._fc_seen:
+                return
+            self._fc_seen.add(key)
         for item in items or []:
             call_id = str(item.get("call_id") or "")
             name = str(item.get("name") or "")
@@ -1525,9 +1637,11 @@ class DuplexSession:
                     else:
                         _log(f"✂ 动作超本轮上限, 丢弃: {desc}")
             if call_id:
-                if self.engine == "gpt":
-                    # gpt 模式: DataChannel 在浏览器手里 → 由页面代发工具结果
-                    await self._broadcast({"type": "fc_ack", "call_id": call_id})
+                if self.engine in ("gpt", "qwen"):
+                    # gpt/qwen 模式: DataChannel 在浏览器手里 → 由页面代发工具结果
+                    # (qwen: function_call_output + response.create 续答, 见页面 fc_ack)
+                    await self._broadcast({"type": "fc_ack", "call_id": call_id,
+                                           "output": result})
                 elif self._dbws is not None:
                     try:
                         await self._dbws.send(json.dumps({

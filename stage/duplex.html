@@ -136,6 +136,7 @@ button.mic-on{background:var(--ok); border-color:var(--ok); color:#04180d; font-
             <span style="color:var(--dim);font-size:12px">语音引擎</span>
             <button id="engDoubao" class="mic-on">豆包全双工</button>
             <button id="engGpt">GPT (gpt-live-1.1)</button>
+            <button id="engQwen">Qwen (qwen-omni)</button>
           </div>
         </div>
       </div>
@@ -191,6 +192,20 @@ button.mic-on{background:var(--ok); border-color:var(--ok); color:#04180d; font-
     「让她直接说」和打招呼仅豆包模式支持。</div>
   <div class="hint">GPT 模式走浏览器 WebRTC 直连网关; 声音同样只从 Vidu 视频里听。
     「让她直接说」和打招呼仅豆包模式支持。</div>
+  <h3>Qwen (阿里云百炼 qwen-omni-realtime)</h3>
+  <label>DashScope API Key(新加坡地域)</label>
+  <input type="password" id="s_qwenkey" placeholder="已配置则留空">
+  <label>业务空间 ID(WorkspaceId, 拼在域名里)</label>
+  <input id="s_qwenws" placeholder="例如 ws-xxxxxxxx">
+  <label>地域</label>
+  <input id="s_qwenregion" placeholder="ap-southeast-1">
+  <label>模型</label>
+  <input id="s_qwenmodel" placeholder="qwen3.8-omni-flash-realtime">
+  <label>音色</label>
+  <input id="s_qwenvoice" placeholder="Tina">
+  <div class="hint">海外=新加坡(ap-southeast-1), 北京地域的 Key 不通用。
+    Qwen 走浏览器 WebRTC 直连百炼; 人设用 persona/qwen.md(缺省回落 girlfriend.md);
+    原生 Function Calling 支持 perform_action 动作和 play_music 放歌。</div>
   <div style="margin-top:14px; display:flex; gap:8px">
     <button class="primary" id="btnSave">保存</button>
     <button id="btnCloseDrawer">关闭</button>
@@ -306,6 +321,12 @@ async function loadSettings(){
     $("s_gptmodel").value = g.model || "";
     fillVoiceSel($("s_gptvoice_sel"), $("s_gptvoice"), VOICES_GPT, g.voice || "");
     $("s_gptkey").placeholder = g.api_key_set ? "已配置(不显示)" : "网关的 Bearer Key";
+    const qw = s.qwenlive || {};
+    $("s_qwenws").value = qw.workspace || "";
+    $("s_qwenregion").value = qw.region || "ap-southeast-1";
+    $("s_qwenmodel").value = qw.model || "";
+    $("s_qwenvoice").value = qw.voice || "";
+    $("s_qwenkey").placeholder = qw.api_key_set ? "已配置(不显示)" : "百炼新加坡地域 DashScope API Key";
     const av = s.avatar || {};
     const sel = $("s_avatar_sel");
     sel.innerHTML = "";
@@ -333,6 +354,13 @@ $("btnSave").onclick = async ()=>{
   gpt.voice = voiceValue($("s_gptvoice_sel"), $("s_gptvoice"), VOICES_GPT);
   const gk = $("s_gptkey").value.trim(); if (gk) gpt.api_key = gk;
   if (Object.keys(gpt).length) patch.gptlive = gpt;
+  const qw = {};
+  const qk = $("s_qwenkey").value.trim(); if (qk) qw.api_key = qk;
+  const qws = $("s_qwenws").value.trim(); if (qws) qw.workspace = qws;
+  const qrg = $("s_qwenregion").value.trim(); if (qrg) qw.region = qrg;
+  const qm = $("s_qwenmodel").value.trim(); if (qm) qw.model = qm;
+  const qv = $("s_qwenvoice").value.trim(); if (qv) qw.voice = qv;
+  if (Object.keys(qw).length) patch.qwenlive = qw;
   const avSel = $("s_avatar_sel").value;
   if (avSel) patch.avatar = {current: avSel};
   try{
@@ -341,6 +369,7 @@ $("btnSave").onclick = async ()=>{
     if (!r.ok) throw new Error(await r.text());
     $("s_apikey").value = "";
     $("s_gptkey").value = "";
+    $("s_qwenkey").value = "";
     $("saveHint").textContent = "已保存 ✓ " + (k ? "(下一场生效)" : "");
     toast("设置已保存");
   }catch(e){ toast("保存失败: " + e.message, true); }
@@ -348,12 +377,14 @@ $("btnSave").onclick = async ()=>{
 
 /* ── 引擎选择 ── */
 function setEngine(eng){
-  state.engine = (eng === "gpt") ? "gpt" : "doubao";
+  state.engine = (eng === "gpt" || eng === "qwen") ? eng : "doubao";
   $("engDoubao").className = state.engine === "doubao" ? "mic-on" : "";
   $("engGpt").className = state.engine === "gpt" ? "mic-on" : "";
+  $("engQwen").className = state.engine === "qwen" ? "mic-on" : "";
 }
 $("engDoubao").onclick = ()=> setEngine("doubao");
 $("engGpt").onclick = ()=> setEngine("gpt");
+$("engQwen").onclick = ()=> setEngine("qwen");
 
 /* ── RTC 只订阅(与舞台页同款 ARTC 接法) ── */
 function tryPlay(){
@@ -652,6 +683,71 @@ async function connectGpt(micStream){
   }, 8000);
   chatLine("sys", "—— GPT 网关已接通(WebRTC) ——");
 }
+/* ── Qwen 模式(阿里云百炼 qwen-omni-realtime): 浏览器 WebRTC 直连 ──
+   与 GPT 同构: 麦克风轨道直传; 她的声音经 captureRemoteAudio 回流喂 Vidu。
+   差异: 事件走服务端固定 "txt" DataChannel; 收到首条 txt 消息后要发
+   session.update 配置会话(人设/音色/VAD/工具, 配置由桥随 SDP 响应带回,
+   key 不进浏览器); FC 工具结果 function_call_output + response.create 续答。 */
+async function connectQwen(micStream){
+  const pc = new RTCPeerConnection();
+  state.pc = pc;
+  pc.addTrack(micStream.getAudioTracks()[0], micStream);
+  const dc = pc.createDataChannel("oai-events");   // 触发 SDP 协商(官方示例通道名随意)
+  let txt = null, sentUpdate = false, qwenCfg = null;
+  const sendUpdate = () => {
+    if (sentUpdate || !qwenCfg || !txt || txt.readyState !== "open") return;
+    sentUpdate = true;
+    const s = {
+      modalities: ["text", "audio"],
+      voice: qwenCfg.voice || "Tina",
+      audio: { input:  {format: {type: "pcm", sample_rate: 16000}},
+               output: {format: {type: "pcm", sample_rate: 24000}} },
+      instructions: qwenCfg.instructions || "",
+      turn_detection: qwenCfg.turn_detection || {type:"server_vad", threshold:0.5, silence_duration_ms:800},
+    };
+    if (qwenCfg.input_audio_transcription) s.input_audio_transcription = qwenCfg.input_audio_transcription;
+    if ((qwenCfg.tools || []).length) s.tools = qwenCfg.tools;
+    txt.send(JSON.stringify({type: "session.update", event_id: "su1", session: s}));
+    chatLine("sys", "—— Qwen session.update 已下发(人设 " + (qwenCfg.instructions||"").length + " 字符, 工具 " + (qwenCfg.tools||[]).length + " 个) ——");
+  };
+  const wire = ch => {
+    ch.onmessage = e => {
+      let d; try{ d = JSON.parse(e.data); }catch(_){ return; }
+      if (ch === txt) sendUpdate();          // 官方要求: txt 首条消息后再配置
+      if (state.ws && state.ws.readyState === 1)
+        state.ws.send(JSON.stringify({type:"event", data:d}));
+    };
+  };
+  wire(dc);
+  pc.ondatachannel = e => {
+    if (e.channel.label === "txt"){ txt = e.channel; state.dc = e.channel; wire(e.channel);
+      e.channel.onopen = () => setTimeout(sendUpdate, 500); }   // 兜底: txt 一直不发消息也配置
+  };
+  pc.ontrack = e => {
+    if (e.track.kind === "video"){
+      $("video").srcObject = new MediaStream([e.track]);
+      $("mask").style.display = "none";
+      tryPlay();
+    } else if (e.track.kind === "audio"){
+      captureRemoteAudio(new MediaStream([e.track]));
+    }
+  };
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await waitIce(pc);
+  const r = await fetch("/api/duplex/sdp?sid=" + encodeURIComponent(state.sid||""), {method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({sdp: pc.localDescription.sdp})});
+  if (!r.ok){
+    let msg = ""; try{ msg = (await r.json()).detail || ""; }catch(_){}
+    throw new Error(msg || ("SDP 交换失败 HTTP " + r.status));
+  }
+  const j = await r.json();
+  qwenCfg = j;
+  state.qwenCfg = j;
+  await pc.setRemoteDescription({type:"answer", sdp: j.sdp});
+  chatLine("sys", "—— Qwen 网关已接通(WebRTC) ——");
+}
 function captureRemoteAudio(stream){
   // 她的音频: 抓成 PCM 24k 回传服务器喂 Vidu; gain=0 不在本地外放(只从视频听)
   const ac = new AudioContext({sampleRate:24000});
@@ -691,8 +787,8 @@ async function toggleMic(){
   }
   const on = !state.micOn;
   setMicUI(on);
-  if (state.engine === "gpt"){
-    // GPT: 直接关/开轨道(网关侧 VAD 自然停止识别)
+  if (state.engine === "gpt" || state.engine === "qwen"){
+    // GPT/Qwen: 直接关/开轨道(网关侧 VAD 自然停止识别)
     state.micStream.getAudioTracks().forEach(t => { t.enabled = on; });
     return;
   }
@@ -719,11 +815,21 @@ async function openWs(){
     else if (ev.type === "reply"){ chatLine("dh", ev.text); duckMusic(); }
     else if (ev.type === "action"){ chatLine("sys", "🎬 " + ev.text); }
     else if (ev.type === "fc_ack"){
-      // GPT 模式: 工具结果由页面代发回网关(DataChannel 在浏览器手里)
-      if (state.dc && state.dc.readyState === "open")
-        state.dc.send(JSON.stringify({type:"conversation.item.create",
-          items:[{type:"message", role:"tool", call_id: ev.call_id,
-                  content:[{type:"input_text", text:"done"}]}]}));
+      // GPT/Qwen 模式: 工具结果由页面代发回网关(DataChannel 在浏览器手里)
+      if (state.dc && state.dc.readyState === "open"){
+        if (state.engine === "qwen"){
+          // qwen: function_call_output + response.create 触发续答(官方流程)
+          state.dc.send(JSON.stringify({type:"conversation.item.create",
+            event_id: "fco_" + ev.call_id,
+            item:{type:"function_call_output", call_id: ev.call_id,
+                  output: ev.output || "done"}}));
+          state.dc.send(JSON.stringify({type:"response.create", event_id: "rc_" + ev.call_id}));
+        } else {
+          state.dc.send(JSON.stringify({type:"conversation.item.create",
+            items:[{type:"message", role:"tool", call_id: ev.call_id,
+                    content:[{type:"input_text", text: ev.output || "done"}]}]}));
+        }
+      }
     }
     else if (ev.type === "listening"){ chatLine("sys", "🎙 …"); }
     else if (ev.type === "music"){ onMusic(ev); }
@@ -823,12 +929,13 @@ $("btnStart").onclick = async ()=>{
     setPhase("idle");
     return;
   }
-  if (state.engine === "gpt"){
-    // GPT: 麦克风轨道已就绪 → WebRTC 直连网关(她的声音经 WS 回来喂 Vidu)
-    try{ await connectGpt(state.micStream); }
+  if (state.engine === "gpt" || state.engine === "qwen"){
+    // GPT/Qwen: 麦克风轨道已就绪 → WebRTC 直连网关(她的声音经 WS 回来喂 Vidu)
+    const isQ = state.engine === "qwen";
+    try{ isQ ? await connectQwen(state.micStream) : await connectGpt(state.micStream); }
     catch(e){
-      chatLine("warn", "❌ GPT 网关连接失败: " + e.message);
-      toast("GPT 网关连接失败: " + e.message, true);
+      chatLine("warn", "❌ 网关连接失败: " + e.message);
+      toast((isQ ? "Qwen" : "GPT") + " 网关连接失败: " + e.message, true);
       setPhase("idle"); stopMic(); return;
     }
   }
@@ -846,7 +953,7 @@ $("btnStop").onclick = async ()=>{
 };
 $("sayInput").addEventListener("keydown", async e=>{
   if (e.key !== "Enter") return;
-  if (state.engine === "gpt"){ toast("「让她直接说」仅豆包模式支持", true); return; }
+  if (state.engine !== "doubao"){ toast("「让她直接说」仅豆包模式支持", true); return; }
   const t = e.target.value.trim();
   if (!t) return;
   try{

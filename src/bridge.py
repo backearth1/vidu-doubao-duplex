@@ -1610,9 +1610,14 @@ async def duplex_sdp(body: DuplexSdpBody, sid: str = ""):
     try:
         s = _duplex_get(sid)
         answer = await s.sdp_exchange(body.sdp)
-        # gpt-live: 人设文本一并下发, 浏览器在 session.started 回显为空时
-        # 用 session.instructions.append(delegation_id=null) 补注(见 connectGpt)
-        return {"sdp": answer, "instructions": getattr(s, "gpt_persona", "") or ""}
+        # 随 answer SDP 带回会话配置(浏览器在 DataChannel 上自己发):
+        # · gpt-live: instructions 为空时页面用 session.instructions.append 补注
+        # · qwen: instructions/tools/voice/turn_detection/转写 → 页面拼 session.update
+        out = {"sdp": answer, "instructions": getattr(s, "gpt_persona", "") or ""}
+        qc = getattr(s, "qwen_cfg", None)
+        if qc:
+            out.update(qc)
+        return out
     except RuntimeError as e:
         raise err(502, str(e)) from e
 
