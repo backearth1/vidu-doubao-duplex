@@ -306,6 +306,7 @@ flowchart TD
 - **原生 Function Calling**：`session.tools` 用嵌套结构 `{"type":"function","function":{...}}`；`perform_action`（动作→Vidu type9）与 `play_music` 都可用，与豆包同套工具。工具结果 `conversation.item.create`（`item.type:"function_call_output"`）后**必须显式 `response.create` 续答**。`response.function_call_arguments.done` 取 `call_id`，`response.output_item.done` 兜底（arguments 有空参中间态，代码按 call_id/item_id 去重）。
 - **用户语音转写**：`session.input_audio_transcription: {"model":"qwen3-asr-flash-realtime"}` 启用；`…transcription.delta` 的 `text`=已确认前缀（累计快照）+`stash`=待确认尾巴（与 gpt-live 的纯增量不同，代码分别处理）。
 - **打断**：`input_audio_buffer.speech_started`→打断清帧（gen+1 作废旧音频队列）。
+- **括号动作→type9**（2026-12-15）：qwen 端到端模型的回复文本自带全角括号舞台指令（实测 `（挥手）``（眨眼）`，括号内容不念出声），`ActionTagStream(qwen=True)` 从 `response.audio_transcript.delta` 流式剥离并直发 Vidu type9（每轮上限 `action_llm.max_per_reply`，默认 2），字幕只留干净口语；人设动作规则也改为引导全角括号写法。半截未闭合括号流式扣留、收尾丢弃，普通引擎（豆包 FC / gpt）不受影响。
 - 人设：`persona/qwen.md`（缺省回落 girlfriend.md）；音色默认 Tina。
 
 ## 目录
