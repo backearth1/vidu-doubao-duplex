@@ -214,17 +214,7 @@ def public() -> dict:
         del qw["api_key"]
     else:
         qw["api_key_set"] = False
-    # qwen 人设回显: 优先人工覆盖(qwenlive.persona), 空则回显 persona/qwen.md 原文,
-    # 前端设置抽屉据此展示并可编辑保存
-    qw.setdefault("persona", "")
-    ptext = str(qw.get("persona") or "").strip()
-    if not ptext:
-        pf = CONF_PATH.parent / "persona" / "qwen.md"
-        if not pf.exists():
-            pf = CONF_PATH.parent / "persona" / "girlfriend.md"
-        try:
-            ptext = pf.read_text(encoding="utf-8")
-        except Exception:
-            ptext = ""
-    qw["persona_effective"] = ptext
+    # qwen 人设回显: 完全由用户控制(qwenlive.persona), 无项目内默认文件;
+    # 留空就回空, 前端据此显示"未设置"
+    qw["persona_effective"] = str(qw.get("persona") or "")
     return conf
