@@ -202,6 +202,8 @@ class DuplexSession:
             )
             return txt
         if not self._actions_on():
+            if engine == "qwen":
+                txt = self._QWEN_FORMAT_RULE + "\n\n" + txt
             return txt
         names = action_lib.load_names()
         al = appconf.load().get("action_llm") or {}
@@ -216,6 +218,8 @@ class DuplexSession:
         # transcript 零括号、动作全部经 FC 直发(不进音频)。所以 qwen 与豆包一样
         # 走 FC 主动作; ActionTagStream(qwen=True) 保留作兜底(泄漏括号仍会剥离+出动作)。
         cap = int(al.get("max_per_reply", 2) or 2)
+        if engine == "qwen":
+            txt = self._QWEN_FORMAT_RULE + "\n\n" + txt
         txt += (
             "\n\n## 动作规则(重要)\n"
             "- 你在直播镜头前, 有一个真实的身体。说话时可以配合内容做肢体动作。\n"
@@ -229,6 +233,15 @@ class DuplexSession:
             "- 调用工具不影响你继续说话, 不用等工具结果。"
         )
         return txt
+
+    # qwen 输出格式铁律: 必须放在 instructions 最顶部(陪聊类人设会把模型带向
+    # 角色扮演圈"括号写动作"的习惯, 且端到端模型会把括号内容念出声 —— 2026-12-15
+    # 输出音频 ASR 实锤; 配合 temperature 0.4 实测可控)
+    _QWEN_FORMAT_RULE = (
+        "【输出格式铁律(最高优先级, 任何时候都不得违反)】你的每一句话都会直接变成语音说给对方听。"
+        "回复必须是纯口语, 严禁出现任何括号、星号或动作/表情的文字描述。"
+        "肢体动作只能通过调用 perform_action 工具来表达, 调用工具不需要等待, 不影响你说话。"
+    )
 
     def _persona_text(self) -> str:
         """人设原文(动作导演 LLM 的参考人设): 不带豆包动作规则 —— 那些是
@@ -837,6 +850,10 @@ class DuplexSession:
             # 官方示例参数, 效果不对再换 {"type":"semantic_vad_ec"}
             "turn_detection": {"type": "server_vad", "threshold": 0.5,
                                "silence_duration_ms": 800},
+            # 低 temperature 显著提高对"纯口语、不写括号动作"格式规则的服从
+            # (2026-12-15 实测: 默认温度下陪聊人设 2/3 轮写（动作）且念出声;
+            #  0.4 三轮零泄漏且 FC 正常、语气仍有变化)
+            "temperature": float((appconf.load().get("qwenlive") or {}).get("temperature", 0.4)),
             # 用户语音转写(音乐控制/点歌/导演全靠它): 固定 qwen3-asr-flash-realtime
             "input_audio_transcription": {"model": "qwen3-asr-flash-realtime"},
         }
@@ -1296,6 +1313,10 @@ class DuplexSession:
             "instructions": self._instructions("qwen"),
             "turn_detection": {"type": "server_vad", "threshold": 0.5,
                                "silence_duration_ms": 800},
+            # 低 temperature 显著提高对"纯口语、不写括号动作"格式规则的服从
+            # (2026-12-15 实测: 默认温度下陪聊人设 2/3 轮写（动作）且念出声;
+            #  0.4 三轮零泄漏且 FC 正常、语气仍有变化)
+            "temperature": float(q.get("temperature", 0.4)),
             "input_audio_transcription": {"model": "qwen3-asr-flash-realtime"},
         }
         tools = self._tools_qwen()

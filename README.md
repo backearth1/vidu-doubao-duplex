@@ -306,7 +306,7 @@ flowchart TD
 - **原生 Function Calling**：`session.tools` 用嵌套结构 `{"type":"function","function":{...}}`；`perform_action`（动作→Vidu type9）与 `play_music` 都可用，与豆包同套工具。工具结果 `conversation.item.create`（`item.type:"function_call_output"`）后**必须显式 `response.create` 续答**。`response.function_call_arguments.done` 取 `call_id`，`response.output_item.done` 兜底（arguments 有空参中间态，代码按 call_id/item_id 去重）。
 - **用户语音转写**：`session.input_audio_transcription: {"model":"qwen3-asr-flash-realtime"}` 启用；`…transcription.delta` 的 `text`=已确认前缀（累计快照）+`stash`=待确认尾巴（与 gpt-live 的纯增量不同，代码分别处理）。
 - **打断**：`input_audio_buffer.speech_started`→打断清帧（gen+1 作废旧音频队列）。
-- **动作通道：FC 为主，括号兜底**（2026-12-15）：qwen 端到端模型爱在回复文本里自带（动作）括号舞台指令，且**真的会念出声**（输出音频 ASR 复听实锤，人设禁止也不完全服从）；而引导它走 `perform_action` FC 工具则 transcript 零括号、动作全部经 FC 直发（不进音频）。因此人设动作规则与豆包一致（FC 主动作 + 严禁文本写括号），`ActionTagStream(qwen=True)` 作兜底——万一仍泄漏括号，会从 `response.audio_transcript.delta` 流式剥离（半截扣留、收尾丢弃）并直发 Vidu type9，字幕只留干净口语。
+- **动作通道：FC 为主，括号兜底**（2026-12-15）：qwen 端到端模型爱在回复文本里自带（动作）括号舞台指令，且**真的会念出声**（输出音频 ASR 复听实锤，人设禁止也不完全服从）；而引导它走 `perform_action` FC 工具则 transcript 零括号、动作全部经 FC 直发（不进音频）。因此人设动作规则与豆包一致（FC 主动作 + 严禁文本写括号），并把「输出格式铁律」前置到 instructions 顶部、session 温度压到 `qwenlive.temperature`（默认 0.4，实测默认温度下陪聊类人设 2/3 轮写括号且念出声，0.4 三轮零泄漏），`ActionTagStream(qwen=True)` 作兜底——万一仍泄漏括号，会从 `response.audio_transcript.delta` 流式剥离（半截扣留、收尾丢弃）并直发 Vidu type9，字幕只留干净口语。
 - 人设：**完全由用户控制**（舞台设置抽屉「人设」→ `qwenlive.persona`，2026-12-15 起不再回落 `persona/qwen.md`；留空=一句极简兜底）；音色默认 Tina。
 
 ## 目录
