@@ -147,6 +147,9 @@ class DuplexSession:
         engine = engine or self.engine
         c = self._conf()
         txt = str(c.get("instructions") or "").strip()
+        if engine == "qwen" and not txt:
+            # 2026-12-15: 页面设置抽屉可人工改 qwenlive.persona(留空=用 persona/qwen.md)
+            txt = str((appconf.load().get("qwenlive") or {}).get("persona") or "").strip()
         if not txt:
             # 2026-12-06: gpt 引擎用 persona/samantha.md(电影《Her》的 Samantha 口吻);
             # 豆包维持 girlfriend.md(小玖)。2026-12-14: qwen 引擎用 qwen.md(缺省回落

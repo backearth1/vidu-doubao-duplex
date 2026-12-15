@@ -208,11 +208,14 @@ button.mic-on{background:var(--ok); border-color:var(--ok); color:#04180d; font-
   <input id="s_qwenmodel" placeholder="qwen3.5-omni-flash-realtime">
   <label>音色</label>
   <input id="s_qwenvoice" placeholder="Tina">
+  <label>人设(留空 = 用 persona/qwen.md 默认)</label>
+  <textarea id="s_qwenpersona" placeholder="加载中…" style="min-height:220px"></textarea>
+  <div class="hint">可直接修改上面的文本点「保存」，下一场连线生效；清空保存则恢复 persona/qwen.md 默认。</div>
   <div class="hint">海外=新加坡(ap-southeast-1), 北京地域的 Key 不通用。
     WS 方式: 麦克风经服务器转发百炼, 只需 API Key, 可用模型 qwen3.5-omni-flash-realtime /
     qwen3-omni-flash-realtime / qwen-omni-turbo-realtime(qwen3.8 / 3.5-plus 需业务空间)。
     WebRTC 方式: 浏览器直连百炼, 需业务空间 ID。
-    人设用 persona/qwen.md(缺省回落 girlfriend.md);
+    人设可在下方文本框人工修改保存(留空用 persona/qwen.md);
     原生 Function Calling 支持 perform_action 动作和 play_music 放歌。</div>
   <div style="margin-top:14px; display:flex; gap:8px">
     <button class="primary" id="btnSave">保存</button>
@@ -341,6 +344,7 @@ async function loadSettings(){
     $("s_qwenregion").value = qw.region || "ap-southeast-1";
     $("s_qwenmodel").value = qw.model || "";
     $("s_qwenvoice").value = qw.voice || "";
+    $("s_qwenpersona").value = qw.persona || qw.persona_effective || "";
     $("s_qwenkey").placeholder = qw.api_key_set ? "已配置(不显示)" : "百炼新加坡地域 DashScope API Key";
     const av = s.avatar || {};
     const sel = $("s_avatar_sel");
@@ -376,6 +380,7 @@ $("btnSave").onclick = async ()=>{
   const qrg = $("s_qwenregion").value.trim(); if (qrg) qw.region = qrg;
   const qm = $("s_qwenmodel").value.trim(); if (qm) qw.model = qm;
   const qv = $("s_qwenvoice").value.trim(); if (qv) qw.voice = qv;
+  qw.persona = $("s_qwenpersona").value;   // 总是带上: 清空保存=恢复 persona/qwen.md 默认
   if (Object.keys(qw).length) patch.qwenlive = qw;
   const avSel = $("s_avatar_sel").value;
   if (avSel) patch.avatar = {current: avSel};
