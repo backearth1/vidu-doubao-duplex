@@ -23,6 +23,13 @@ _cache: dict = {"mtime": -1.0, "names": []}
 TAG_RE = re.compile(r"[\[【]\s*动作\s*[:：]\s*([^\[\]【】\n]{1,40}?)\s*[\]】]")
 # 尚未闭合的标记前缀(流式时要先扣住, 等闭合再判断)
 _OPEN_RE = re.compile(r"[\[【][^\[\]【】\n]{0,46}$")
+# qwen(端到端语音模型)的动作标记: 回复文本里自带全角括号舞台指令, 如（挥手）（眨眼）
+# (2026-12-15 实测: response.audio_transcript 增量流逐字送出, 括号内容不念出声);
+# 同时兼容旧 [动作:xx] 写法。动作短语 1~40 字, 不含括号/换行。
+TAG_RE_QWEN = re.compile(
+    r"[\[【]\s*动作\s*[:：]\s*(?P<a>[^\[\]【】\n]{1,40}?)\s*[\]】]"
+    r"|[（(](?P<b>[^（）()\[\]【】\n]{1,40}?)\s*[)）]")
+_OPEN_RE_QWEN = re.compile(r"[\[【（(][^\[\]【】（）\n]{0,46}$")
 
 
 def load_names() -> list[str]:
@@ -101,14 +108,19 @@ class ActionTagStream:
     关键: 一个标记可能被拆在多个 delta 里("[动", "作:飞", "吻]"), 所以末尾未闭合的
     "[..." 要先扣住不放出, 等闭合或确认不是标记再放。否则 TTS 会把半个标记念出来。"""
 
-    def __init__(self):
+    def __init__(self, qwen: bool = False):
         self.buf = ""
+        # qwen 引擎用扩展正则: 除 [动作:xx] 外还剥她自带的（动作）括号舞台指令
+        self._tag = TAG_RE_QWEN if qwen else TAG_RE
+        self._open = _OPEN_RE_QWEN if qwen else _OPEN_RE
 
     def feed(self, delta: str) -> tuple[str, list[str]]:
         self.buf += delta or ""
-        acts = [m.group(1).strip() for m in TAG_RE.finditer(self.buf)]
-        text = TAG_RE.sub("", self.buf)
-        m = _OPEN_RE.search(text)
+        acts = [((m.group("a") or m.group("b") or "") if self._tag is TAG_RE_QWEN
+                 else m.group(1)).strip()
+                for m in self._tag.finditer(self.buf)]
+        text = self._tag.sub("", self.buf)
+        m = self._open.search(text)
         if m:                                    # 末尾疑似没写完的标记: 扣住
             self.buf, out = text[m.start():], text[:m.start()]
         else:
@@ -119,6 +131,7 @@ class ActionTagStream:
         """收尾: 剩下的若还是半截标记就丢掉(宁可少一个字也不念出"[动作:"), 否则原样放出。"""
         out, acts = self.feed("")
         rest, self.buf = self.buf, ""
-        if re.match(r"[\[【]\s*动", rest):
+        if re.match(r"[\[【]\s*动", rest) or (self._tag is TAG_RE_QWEN
+                                             and re.match(r"[（(]", rest)):
             rest = ""
         return out + rest, acts

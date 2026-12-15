@@ -209,14 +209,30 @@ class DuplexSession:
             # 动作通道暂缺 → 不注入动作规则, 纯对话。
             return txt
         # ⚠ 端到端模型自己合成语音 —— 回复文本里写 [动作:xx] 标签会被**念出来**
-        # (2026-11-26 实测: 每句都在说"动作,,")。所以动作走 Function Calling:
+        # (2026-11-26 实测: 每句都在说"动作,,")。所以豆包动作走 Function Calling:
         # 工具调用不进 TTS, 服务端收到 FC 事件后转成 Vidu type9。
+        cap = int(al.get("max_per_reply", 2) or 2)
+        if engine == "qwen":
+            # 2026-12-15: qwen 端到端模型的回复文本里本来就自带（动作）括号舞台
+            # 指令(实测: （挥手）（眨眼）, 括号内容不念出声), 与其禁止不如收编 ——
+            # 括号动作经 ActionTagStream(qwen) 流式剥离后直发 Vidu type9。
+            txt += (
+                "\n\n## 动作规则(重要)\n"
+                "- 你在直播镜头前, 有一个真实的身体。说话时可以配合内容做肢体动作。\n"
+                "- 想做动作/表情时, 直接把动作描述写在全角括号里, 如（挥手）（捂嘴笑）"
+                "（凑近镜头眨眼）, 括号内容只给系统看, 不要念出声。\n"
+                f"- 每轮最多 {cap} 个括号动作, 大约每 "
+                f"{int(al.get('chars_per_action', 25) or 25)} 字一个, 不要每句都做。\n"
+                f"- 动作描述要自然具体(2~12 个字最好), 参考: {lib}。\n"
+                "- 只用全角括号（）, 不要用方括号或'动作:'前缀。"
+            )
+            return txt
         txt += (
             "\n\n## 动作规则(重要)\n"
             "- 你在直播镜头前, 有一个真实的身体。说话时可以配合内容做肢体动作。\n"
             "- 想做动作时, 调用工具 perform_action, 用一句自然的动作描述作参数"
             f"(参考动作: {lib})。\n"
-            f"- 每轮回复最多 {int(al.get('max_per_reply', 2) or 2)} 次动作, 大约每 "
+            f"- 每轮回复最多 {cap} 次动作, 大约每 "
             f"{int(al.get('chars_per_action', 25) or 25)} 字一次, 不要每句都做。\n"
             "- ⚠ 绝对不要在回复文本里写出任何动作标记、方括号、'动作'两个字或任何指令符号 ——"
             " 那些会被你直接念出声。观众只想听你说的话本身。\n"
@@ -1177,7 +1193,8 @@ class DuplexSession:
             while not self._aq.empty():
                 self._aq.get_nowait()
             self._muted = False
-            self._tag_stream = action_lib.ActionTagStream()
+            # qwen: 她的回复文本自带（动作）括号舞台指令 → 剥离+直发 type9
+            self._tag_stream = action_lib.ActionTagStream(qwen=(self.engine == "qwen"))
             self._reply_buf = ""
             self._acts_fired = 0
             self.phase = "live"
