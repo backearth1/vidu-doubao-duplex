@@ -1258,11 +1258,13 @@ class DuplexSession:
         # 绑定业务空间的地址(2026-12-15 实测公共地址 Model.AccessDenied);
         # 纯 Key 走公共地址可用: qwen3.5-omni-flash-realtime(首选)/qwen3-omni-flash-realtime/
         # qwen-omni-turbo-realtime —— 默认取 3.5-flash, 可显式改 model。
+        # ⚠ 国际站拒绝 3.8/3.5-plus 时, 错误事件没有 type 字段(裸 {code,message})
+        #   且随后 1006 裸断——按 type=="error" 判断会漏掉, 必须按 code 兜底。
         model = (str(q.get("model") or "").strip()
                  or ("qwen3.8-omni-flash-realtime" if ws_id else "qwen3.5-omni-flash-realtime"))
         base = (f"wss://{ws_id}.{region}.maas.aliyuncs.com/api-ws/v1/realtime" if ws_id
                 else str(q.get("ws_url") or "wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime"))
-        # qwen3.8 / 3.5-plus 在国际站公共地址是 Model.AccessDenied(2026-12-15 实测),
+        # qwen3.8 / 3.5-plus 在国际站公共地址是 Model.AccessDenied(2026-12-15 复核实锤),
         # 必须给业务空间地址或国内端点(ws_url), 不然报错雾里看花
         if not ws_id and "maas." not in base and \
                 model in ("qwen3.8-omni-flash-realtime", "qwen3.5-omni-plus-realtime") \
