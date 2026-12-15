@@ -417,13 +417,41 @@ async function joinArtc(rtc){
   if (!window.AliRtcEngine){ toast("AliRTC SDK 未加载", true); return; }
   const eng = window.AliRtcEngine.getInstance();
   state.rtcEngine = eng;
-  eng.on("remoteUserOnLineNotify", uid=>{ bindView(uid); setTimeout(()=>bindView(uid), 2200); });
-  eng.on("videoSubscribeStateChanged", (uid)=>bindView(uid));
+  const seenUids = new Set();
+  eng.on("remoteUserOnLineNotify", uid=>{
+    chatLine("sys", "[rtc] 对端上线 uid=" + uid);
+    bindView(uid); setTimeout(()=>bindView(uid), 2200);
+  });
+  eng.on("remoteUserOffLineNotify", uid=>chatLine("warn", "[rtc] 对端离线 uid=" + uid));
+  // 对端轨道真正就绪的事件(比上线事件更可靠): 视频轨可用时才重绑视图。
+  // Vidu 是先进频道、隔几秒才推视频轨 —— 只靠上线事件绑定会赶上"轨还没推",
+  // 表现就是"有声音没画面"(音频 SDK 自动订阅, 画面必须 setRemoteViewConfig)。
+  eng.on("remoteTrackAvailableNotify", function(uid, a, v){
+    chatLine("sys", "[rtc] 对端轨道 uid=" + uid + " audio=" + (a?1:0) + " video=" + (v?1:0));
+    if (v){ bindView(uid); setTimeout(()=>bindView(uid), 500); }
+  });
+  eng.on("videoSubscribeStateChanged", (uid)=>{ bindView(uid); });
   function bindView(uid){
+    seenUids.add(String(uid));
     try{ eng.setRemoteViewConfig($("video"), uid, 1); }catch(e){}
     try{ eng.setRemoteViewConfig($("video"), uid, 2); }catch(e){}
     tryPlay();
   }
+  // 画面心跳: 每 2s 检查 videoWidth, 一直为 0 就周期性重绑(自愈) + 聊天区留痕(诊断)
+  let hbMiss = 0;
+  state.rtcHb = setInterval(()=>{
+    if (!state.joined){ clearInterval(state.rtcHb); return; }
+    const v = $("video");
+    if (v.videoWidth > 0){
+      if (hbMiss) chatLine("sys", "✅ 画面已恢复 " + v.videoWidth + "x" + v.videoHeight);
+      hbMiss = 0; return;
+    }
+    hbMiss++;
+    if (hbMiss % 3 === 1){
+      for (const uid of seenUids){ bindView(uid); }
+      chatLine("warn", "⚠ " + Math.round(hbMiss*2) + "s 仍无画面, 已重绑视图(对端" + seenUids.size + "个)…");
+    }
+  }, 2000);
   // 互动直播 + 观众角色: 不推任何流(麦克风走 WS, 不走 RTC)
   await eng.setChannelProfile("interactive_live");
   await eng.setClientRole("live");
@@ -443,6 +471,7 @@ async function joinArtc(rtc){
   return true;
 }
 function leaveRtc(){
+  try{ clearInterval(state.rtcHb); }catch(e){}
   try{ state.rtcEngine?.leaveChannel(); }catch(e){}
   try{ state.rtcEngine?.destroy(); }catch(e){}
   state.rtcEngine = null; state.joined = false;
