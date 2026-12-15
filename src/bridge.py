@@ -1595,6 +1595,8 @@ async def duplex_start(body: DuplexStartBody | None = None):
         raise
     out = dict(out or {})
     out["sid"] = s.sid
+    # qwen 传输方式: webrtc=浏览器直连(需业务空间ID) / ws=服务端 WS 转发(仅需 Key)
+    out["qwen_transport"] = str(((appconf.load().get("qwenlive") or {}).get("transport")) or "ws")
     out["active"] = _duplex_active()
     out["max"] = mx
     return out

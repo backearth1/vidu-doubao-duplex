@@ -92,6 +92,8 @@ class DuplexSession:
         self._asr_cur = ""             # 当前句 ASR 缓冲(收尾即清, 防跨句累计)
         self._qwen_asr_base = ""       # qwen 转写累计快照基线(text+stash 增量用)
         self._fc_seen: set = set()     # gpt/qwen FC 去重(call_id/item_id/指纹)
+        self._qws = None               # qwen WS 传输(仅需 API Key, 不用业务空间)
+        self._qws_model = ""
         self._asr_t9_last = ""         # 最近一次发给 Vidu type9 的 ASR 文本(去重)
         self._asr_t9_ts = 0.0
         self._act_queue: list = []     # 动作导演排的待发动作队列(随语音节拍逐个 type9)
@@ -111,6 +113,7 @@ class DuplexSession:
         self._ui = None                # 浏览器 WS(同一时刻最多一个)
         self._dbws = None              # 豆包 WS
         self._recv_task: asyncio.Task | None = None
+        self._q_recv_task: asyncio.Task | None = None
         self._feed_task: asyncio.Task | None = None
         self._pump_task: asyncio.Task | None = None
         self._reset_task: asyncio.Task | None = None
@@ -739,6 +742,20 @@ class DuplexSession:
         self._in_bytes += len(data)
         if self.phase != "live":
             return
+        if self.engine == "qwen" and self._qws is not None:
+            # qwen WS 传输: 豆包式管道 —— 麦克风经桥转发, 她的声音走
+            # response.audio.delta 回来(不经 on_browser_audio)
+            if self._muted:
+                return
+            if self._in_frames == 1:
+                _log(f"… qwen WS 麦克风上行开始: {len(data)}B/帧 muted={self._muted}")
+            try:
+                await self._qws.send(json.dumps(
+                    {"type": "input_audio_buffer.append",
+                     "audio": base64.b64encode(data).decode("ascii")}, separators=(",", ":")))
+            except Exception as e:
+                _log(f"⚠ 音频上行失败(qwen WS): {type(e).__name__}: {e}")
+            return
         if self.engine in ("gpt", "qwen"):
             try:
                 self._aq.put_nowait((self._gen, data))
@@ -970,6 +987,15 @@ class DuplexSession:
             if self._reply_buf.strip():
                 self._emit_sentence(self._reply_buf)
                 self._reply_buf = ""
+        elif t == "response.audio.delta":
+            # qwen WS 传输: 她的音频(base64 24k s16le)经桥回来 → 进 _aq 喂 Vidu
+            # (WebRTC 传输音频走 RTP, 该事件不会到达)
+            b64 = str(data.get("delta") or "")
+            if b64:
+                try:
+                    self._aq.put_nowait((self._gen, base64.b64decode(b64)))
+                except asyncio.QueueFull:
+                    self._fstats["queue_drops"] = self._fstats.get("queue_drops", 0) + 1
         elif t.endswith("function_call_arguments.done") or (
                 t == "response.output_item.done"
                 and (data.get("item") or {}).get("type") == "function_call"):
@@ -1015,16 +1041,28 @@ class DuplexSession:
             self.usage = data.get("usage") or data
         elif t == "error":
             err = data.get("error") or data
-            msg = f"gpt-live 错误 {err.get('code', '')} {err.get('message', '')}".strip()
+            msg = f"引擎错误 {err.get('code', '')} {err.get('message', '')}".strip()
             _log(f"❌ {msg}")
             await self._broadcast({"type": "error", "text": msg})
+            # 鉴权/配置类错误是致命的(否则 qwen WS 会话挂着不动); 单轮偶发错误交给模型自愈
+            code = str(err.get("code") or "")
+            if any(k in code for k in ("401", "403", "Invalid", "Access")) \
+                    or "api key" in msg.lower():
+                await self.finalize("engine_error", msg)
         else:
             _log(f"… gpt事件 {t}")
 
     async def set_mic(self, on: bool) -> None:
         """开麦/闭麦。豆包要求: 不再发音频帧时必须显式静音, 恢复时取消静音。"""
         want_muted = not on
-        if self._dbws is None or self._muted == want_muted:
+        if self._muted == want_muted:
+            return
+        if self._dbws is None:
+            # qwen WS 传输: 无 mute 协议, 闭麦=停止转发麦克风帧
+            # (server_vad 收不到声音自然收尾她的本轮)
+            if self.engine == "qwen" and self._qws is not None:
+                self._muted = want_muted
+                _log("🎤 qwen WS " + ("开麦" if on else "闭麦"))
             return
         self._muted = want_muted
         try:
@@ -1103,10 +1141,10 @@ class DuplexSession:
                     raise RuntimeError("未配置 gptlive.api_key(GPT 实时语音网关的 Bearer Key)")
             if eng == "qwen":
                 q = conf.get("qwenlive") or {}
-                miss = [k for k in ("api_key", "workspace") if not str(q.get(k) or "").strip()]
+                miss = [k for k in ("api_key",) if not str(q.get(k) or "").strip()]
                 if miss:
                     raise RuntimeError("未配置 qwenlive." + "/".join(miss) +
-                                       "(阿里云百炼新加坡地域的 API Key 与业务空间 ID, 设置抽屉可填)")
+                                       "(阿里云百炼 DashScope API Key, 设置抽屉可填)")
             vu.configure(conf.get("vidu") or {})
             ov = dict(overrides or {})
             if ov.get("voice"):
@@ -1144,7 +1182,9 @@ class DuplexSession:
             self._feed_task = asyncio.create_task(self._feeder())
             if eng == "doubao":
                 await self._doubao_start()
-            # gpt 模式: 网关 WS 由浏览器 WebRTC 直连, 服务端只代理 SDP 换取(/api/duplex/sdp)
+            elif eng == "qwen" and str((conf.get("qwenlive") or {}).get("transport") or "ws") != "webrtc":
+                await self._qwen_start()
+            # gpt 模式 + qwen webrtc 模式: 网关 WS 由浏览器 WebRTC 直连, 服务端只代理 SDP 换取(/api/duplex/sdp)
             _log(f"✅ 会话就绪({eng}) live_id={self.live_id}")
             greeting = str(c.get("greeting") or "").strip()
             if greeting and eng == "doubao":
@@ -1204,6 +1244,78 @@ class DuplexSession:
         except asyncio.TimeoutError as e:
             raise RuntimeError("豆包 session.create 无回执(15s): 检查 API Key / 服务开通") from e
 
+    async def _qwen_start(self) -> None:
+        """qwen WS 传输(2026-12-15): 仅需 DashScope API Key, 不用业务空间 ID。
+        服务端直连 wss://…/api-ws/v1/realtime —— 麦克风 16k 经桥转发
+        (input_audio_buffer.append), 她的音频 response.audio.delta(24k) 进 _aq
+        喂 Vidu(与 gpt 回流共用 feeder/jitter 管道)。填了 workspace 的用户可
+        transport:"webrtc" 走浏览器直连(见 _qwen_exchange)。"""
+        q = appconf.load().get("qwenlive") or {}
+        key = str(q.get("api_key") or "").strip()
+        ws_id = str(q.get("workspace") or "").strip()
+        region = str(q.get("region") or "ap-southeast-1").strip()
+        # 官方文档: qwen3.8-omni-flash-realtime / qwen3.5-omni-plus-realtime 必须用
+        # 绑定业务空间的地址(2026-12-15 实测公共地址 Model.AccessDenied);
+        # 纯 Key 走公共地址可用: qwen3.5-omni-flash-realtime(首选)/qwen3-omni-flash-realtime/
+        # qwen-omni-turbo-realtime —— 默认取 3.5-flash, 可显式改 model。
+        model = (str(q.get("model") or "").strip()
+                 or ("qwen3.8-omni-flash-realtime" if ws_id else "qwen3.5-omni-flash-realtime"))
+        base = (f"wss://{ws_id}.{region}.maas.aliyuncs.com/api-ws/v1/realtime" if ws_id
+                else str(q.get("ws_url") or "wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime"))
+        # qwen3.8 / 3.5-plus 在国际站公共地址是 Model.AccessDenied(2026-12-15 实测),
+        # 必须给业务空间地址或国内端点(ws_url), 不然报错雾里看花
+        if not ws_id and "maas." not in base and \
+                model in ("qwen3.8-omni-flash-realtime", "qwen3.5-omni-plus-realtime") \
+                and "dashscope.aliyuncs.com" not in base:
+            raise RuntimeError(
+                f"模型 {model} 需要国内端点或业务空间地址: 请在 qwenlive.ws_url 填 "
+                "wss://dashscope.aliyuncs.com/api-ws/v1/realtime, 或改用 qwen3.5-omni-flash-realtime")
+        url = f"{base}?model={model}"   # ⚠ model 必须作为查询参数, 缺了服务端直接 1009 关闭
+        self._qws = await websockets.connect(
+            url, additional_headers={"Authorization": f"Bearer {key}"}, max_size=None,
+            ssl=signaling.ssl_context(), ping_interval=10, ping_timeout=20, close_timeout=5)
+        self._qws_model = model
+        v = str(q.get("voice") or "Tina").strip()
+        s: dict = {
+            "modalities": ["text", "audio"],
+            "voice": v,
+            "audio": {"input": {"format": {"type": "pcm", "sample_rate": 16000}},
+                      "output": {"format": {"type": "pcm", "sample_rate": 24000}}},
+            "instructions": self._instructions("qwen"),
+            "turn_detection": {"type": "server_vad", "threshold": 0.5,
+                               "silence_duration_ms": 800},
+            "input_audio_transcription": {"model": "qwen3-asr-flash-realtime"},
+        }
+        tools = self._tools_qwen()
+        if tools:
+            s["tools"] = tools
+        self._q_recv_task = asyncio.create_task(self._qwen_recv())
+        _msg = json.dumps({"type": "session.update", "event_id": self._eid(), "session": s},
+                          ensure_ascii=False, separators=(",", ":"))
+        _log(f"… qwen session.update {_msg[:260]}")
+        await self._qws.send(_msg)
+        _log(f"✅ qwen WS 已连接 model={model} voice={v} "
+             f"tools={[t['function']['name'] for t in tools]} url={url.split('//')[1].split('/')[0]}")
+
+    async def _qwen_recv(self) -> None:
+        """qwen WS 事件循环: 复用 _handle_ui_event 的全部映射
+        (转写/打断/speaking 生命周期/字幕/FC/错误)。"""
+        try:
+            async for raw in self._qws:
+                if isinstance(raw, bytes):
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except Exception:
+                    continue
+                await self._handle_ui_event(ev)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            if self.phase == "live":
+                _log(f"⚠ qwen WS 断开: {type(e).__name__}: {str(e)[:120]}")
+                await self.finalize("qwen_ws_closed", str(e)[:120])
+
     async def stop(self, reason: str = "user_end") -> dict:
         self._closing = True
         if self.phase == "live":
@@ -1235,10 +1347,18 @@ class DuplexSession:
         await self._broadcast({"type": "ended", "reason": reason, "detail": detail[:200]})
 
     async def _cleanup_vt(self) -> None:
-        for t in (self._recv_task, self._feed_task, self._pump_task, self._reset_task):
+        for t in (self._recv_task, self._q_recv_task, self._feed_task,
+                  self._pump_task, self._reset_task):
             if t and not t.done():
                 t.cancel()
-        self._recv_task = self._feed_task = self._pump_task = self._reset_task = None
+        self._recv_task = self._q_recv_task = None
+        self._feed_task = self._pump_task = self._reset_task = None
+        if self._qws is not None:
+            try:
+                await self._qws.close()
+            except Exception:
+                pass
+            self._qws = None
         if self._dbws is not None:
             try:
                 await self._dbws.close()
@@ -1637,7 +1757,21 @@ class DuplexSession:
                     else:
                         _log(f"✂ 动作超本轮上限, 丢弃: {desc}")
             if call_id:
-                if self.engine in ("gpt", "qwen"):
+                if self.engine == "qwen" and self._qws is not None:
+                    # qwen WS 传输: 服务端直发工具结果(function_call_output)
+                    # + 显式 response.create 续答(官方协议必须)
+                    try:
+                        await self._qws.send(json.dumps({
+                            "type": "conversation.item.create", "event_id": self._eid(),
+                            "item": {"type": "function_call_output", "call_id": call_id,
+                                     "output": result},
+                        }, ensure_ascii=False, separators=(",", ":")))
+                        await self._qws.send(json.dumps(
+                            {"type": "response.create", "event_id": self._eid()},
+                            separators=(",", ":")))
+                    except Exception as e:
+                        _log(f"⚠ qwen 工具结果回传失败: {e}")
+                elif self.engine in ("gpt", "qwen"):
                     # gpt/qwen 模式: DataChannel 在浏览器手里 → 由页面代发工具结果
                     # (qwen: function_call_output + response.create 续答, 见页面 fc_ack)
                     await self._broadcast({"type": "fc_ack", "call_id": call_id,

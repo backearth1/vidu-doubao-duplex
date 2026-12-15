@@ -316,5 +316,15 @@
     "voice": "willow",
     "proxy": "http://127.0.0.1:10809",
     "api_key": ""
+  },
+  "qwenlive": {
+    "workspace": "",
+    "region": "ap-southeast-1",
+    "transport": "ws",
+    "api_key": "",
+    "ws_url": "",
+    "model": "qwen3.5-omni-flash-realtime",
+    "voice": "Tina",
+    "proxy": ""
   }
 }

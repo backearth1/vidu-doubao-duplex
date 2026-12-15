@@ -195,16 +195,24 @@ button.mic-on{background:var(--ok); border-color:var(--ok); color:#04180d; font-
   <h3>Qwen (阿里云百炼 qwen-omni-realtime)</h3>
   <label>DashScope API Key(新加坡地域)</label>
   <input type="password" id="s_qwenkey" placeholder="已配置则留空">
-  <label>业务空间 ID(WorkspaceId, 拼在域名里)</label>
+  <label>接入方式</label>
+  <select id="s_qwentransport">
+    <option value="ws">服务端 WebSocket(仅需 API Key)</option>
+    <option value="webrtc">浏览器 WebRTC(需业务空间 ID)</option>
+  </select>
+  <label>业务空间 ID(WorkspaceId, 拼在域名里; 仅 WebRTC 方式需要)</label>
   <input id="s_qwenws" placeholder="例如 ws-xxxxxxxx">
   <label>地域</label>
   <input id="s_qwenregion" placeholder="ap-southeast-1">
   <label>模型</label>
-  <input id="s_qwenmodel" placeholder="qwen3.8-omni-flash-realtime">
+  <input id="s_qwenmodel" placeholder="qwen3.5-omni-flash-realtime">
   <label>音色</label>
   <input id="s_qwenvoice" placeholder="Tina">
   <div class="hint">海外=新加坡(ap-southeast-1), 北京地域的 Key 不通用。
-    Qwen 走浏览器 WebRTC 直连百炼; 人设用 persona/qwen.md(缺省回落 girlfriend.md);
+    WS 方式: 麦克风经服务器转发百炼, 只需 API Key, 可用模型 qwen3.5-omni-flash-realtime /
+    qwen3-omni-flash-realtime / qwen-omni-turbo-realtime(qwen3.8 / 3.5-plus 需业务空间)。
+    WebRTC 方式: 浏览器直连百炼, 需业务空间 ID。
+    人设用 persona/qwen.md(缺省回落 girlfriend.md);
     原生 Function Calling 支持 perform_action 动作和 play_music 放歌。</div>
   <div style="margin-top:14px; display:flex; gap:8px">
     <button class="primary" id="btnSave">保存</button>
@@ -226,8 +234,14 @@ const $ = id => document.getElementById(id);
 const state = { phase:"idle", engine:"doubao", ws:null, micStream:null, ac:null, node:null,
                 rtcEngine:null, joined:false, micOn:true, buf:[], micStarting:false,
                 gptPersona:"", gptPersonaDone:false,
-                micSentMs:0, sid:null,
+                micSentMs:0, sid:null, qwenTransport:"ws",
                 pc:null, dc:null, remoteAudioStream:null, audio:null };
+
+/* 豆包与 Qwen-WS: 麦克风 PCM 经桥 WS 转发; gpt 与 Qwen-WebRTC: 走 WebRTC 轨道 */
+function micGoesToWs(){
+  return state.engine === "doubao" ||
+         (state.engine === "qwen" && state.qwenTransport !== "webrtc");
+}
 
 function toast(msg, bad){
   const t = $("toast");
@@ -322,6 +336,7 @@ async function loadSettings(){
     fillVoiceSel($("s_gptvoice_sel"), $("s_gptvoice"), VOICES_GPT, g.voice || "");
     $("s_gptkey").placeholder = g.api_key_set ? "已配置(不显示)" : "网关的 Bearer Key";
     const qw = s.qwenlive || {};
+    $("s_qwentransport").value = qw.transport === "webrtc" ? "webrtc" : "ws";
     $("s_qwenws").value = qw.workspace || "";
     $("s_qwenregion").value = qw.region || "ap-southeast-1";
     $("s_qwenmodel").value = qw.model || "";
@@ -355,6 +370,7 @@ $("btnSave").onclick = async ()=>{
   const gk = $("s_gptkey").value.trim(); if (gk) gpt.api_key = gk;
   if (Object.keys(gpt).length) patch.gptlive = gpt;
   const qw = {};
+  qw.transport = $("s_qwentransport").value === "webrtc" ? "webrtc" : "ws";
   const qk = $("s_qwenkey").value.trim(); if (qk) qw.api_key = qk;
   const qws = $("s_qwenws").value.trim(); if (qws) qw.workspace = qws;
   const qrg = $("s_qwenregion").value.trim(); if (qrg) qw.region = qrg;
@@ -512,13 +528,13 @@ async function startMic(){
     } else {
       try{
         node = new AudioWorkletNode(ac, "mic16k");
-        node.port.onmessage = e => { if (state.engine === "doubao") feedPcm(new Int16Array(e.data), 16000); };
+        node.port.onmessage = e => { if (micGoesToWs()) feedPcm(new Int16Array(e.data), 16000); };
         src.connect(node);
       }catch(err){
         // 兜底: worklet 注册失败(老内核/竞态) → ScriptProcessorNode(已废弃但全兼容)
         console.warn("AudioWorklet 不可用, 降级 ScriptProcessor:", err?.message || err);
         const sp = ac.createScriptProcessor(4096, 1, 1);
-        sp.onaudioprocess = e => { if (state.engine === "doubao") feedPcm(to16kInt16(e.inputBuffer.getChannelData(0), ac.sampleRate), 16000); };
+        sp.onaudioprocess = e => { if (micGoesToWs()) feedPcm(to16kInt16(e.inputBuffer.getChannelData(0), ac.sampleRate), 16000); };
         node = sp;
         src.connect(sp);
       }
@@ -787,11 +803,12 @@ async function toggleMic(){
   }
   const on = !state.micOn;
   setMicUI(on);
-  if (state.engine === "gpt" || state.engine === "qwen"){
-    // GPT/Qwen: 直接关/开轨道(网关侧 VAD 自然停止识别)
+  if (state.engine === "gpt" || (state.engine === "qwen" && state.qwenTransport === "webrtc")){
+    // GPT/Qwen-WebRTC: 直接关/开轨道(网关侧 VAD 自然停止识别)
     state.micStream.getAudioTracks().forEach(t => { t.enabled = on; });
     return;
   }
+  // 豆包 / Qwen-WS: 经桥 WS 控流(服务器侧停止转发音频帧)
   if (state.ws && state.ws.readyState === 1)
     state.ws.send(JSON.stringify({type: on ? "mic_on" : "mic_off"}));
 }
@@ -920,6 +937,7 @@ $("btnStart").onclick = async ()=>{
   }
   const data = await r.json();
   state.sid = data.sid || null;
+  state.qwenTransport = data.qwen_transport === "webrtc" ? "webrtc" : "ws";
   await openWs();
   try{ await startMic(); setMicUI(true); }
   catch(e){
@@ -929,8 +947,8 @@ $("btnStart").onclick = async ()=>{
     setPhase("idle");
     return;
   }
-  if (state.engine === "gpt" || state.engine === "qwen"){
-    // GPT/Qwen: 麦克风轨道已就绪 → WebRTC 直连网关(她的声音经 WS 回来喂 Vidu)
+  if (state.engine === "gpt" || (state.engine === "qwen" && state.qwenTransport === "webrtc")){
+    // GPT/Qwen-WebRTC: 麦克风轨道已就绪 → WebRTC 直连网关(她的声音经 WS 回来喂 Vidu)
     const isQ = state.engine === "qwen";
     try{ isQ ? await connectQwen(state.micStream) : await connectGpt(state.micStream); }
     catch(e){
@@ -939,6 +957,7 @@ $("btnStart").onclick = async ()=>{
       setPhase("idle"); stopMic(); return;
     }
   }
+  // Qwen-WS: 无需直连, 麦克风已由 openWs 链路经桥转发(豆包式管道)
   const ok = await joinArtc(data.rtc || {});
   if (ok){ setPhase("live"); chatLine("sys", "—— 已连线(" + state.engine + " · " + (state.sid||"") + " · 在线 " + (data.active||"?") + "/" + (data.max||"?") + ") ——"); }
   else { chatLine("warn", "RTC 入会失败, 看不到画面; 可再点一次开始连线"); }
