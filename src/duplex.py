@@ -293,7 +293,11 @@ class DuplexSession:
         d = (appconf.load().get("action") or {}).get("director") or {}
         # director.enabled 只关"动作导演本体"(快路径+recaption LLM), 放歌控制/唱歌
         # 检测在它之前且永远生效 —— 2026-12-04 动作改由全双工 FC(perform_action)。
-        director_on = bool(d.get("enabled", True))
+        # ⚠ qwen 引擎一律不走导演(2026-12-16): 导演不知道用户要求了什么动作,
+        #   只会从简单动作库排保守动作, 且与 FC 共享每轮上限先抢满 → FC 被丢弃
+        #   (实锤: qwen 会话 type9 全是导演发的简单动作, FC→type9 零条)。
+        #   qwen 的动作唯一来源=perform_action FC(它自己听懂要求自己写描述)。
+        director_on = bool(d.get("enabled", True)) and self.engine != "qwen"
         # ⓪ 放歌控制(豆包专属): 播放/换一首/下一首/暂停/继续/停。
         #    "唱"字优先 —— 要求她唱的永远走唱歌路径, 不碰曲库。
         mint = self._music_intent(t)
