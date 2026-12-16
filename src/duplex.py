@@ -451,8 +451,10 @@ class DuplexSession:
     # 看着全是"捂嘴笑", 一律不发 —— 唱歌只发身体律动和手在胸前的投入动作。
     _SONG_BAN_PAT = re.compile(r"捂|掩|偷笑|笑场|飞吻|噗嗤|托腮|话筒")
 
-    async def _fire_next_action(self) -> None:
-        """发队列里的下一个动作(type9)。由 _asr_to_vidu(第一个)和 _feeder 节拍调用。"""
+    async def _fire_next_action(self, src: str = "导演") -> None:
+        """发队列里的下一个动作(type9)。由 _asr_to_vidu(第一个)和 _feeder 节拍调用。
+        src=真实来源(导演/FC 不走这里; 唱歌池/听歌池/闲置池), 日志要能区分通道 ——
+        2026-12-16 曾因统一打"动作导演"前缀把闲置池动作误诊成导演 LLM 还在发。"""
         if self.phase != "live" or self.sig is None:
             return
         act = ""
@@ -471,12 +473,12 @@ class DuplexSession:
         self._last_act_ts = time.time()
         try:
             await self.sig.send_input_text(act)
-            _log(f"🎬 动作导演→type9: {act}")
+            _log(f"🎬 动作({src}→type9): {act}")
             await self._broadcast({"type": "action", "text": act})
         except Exception as e:
             _log(f"⚠ 动作发送失败: {e}")
 
-    async def _fire_pool_action(self, pool: list, last_attr: str) -> None:
+    async def _fire_pool_action(self, pool: list, last_attr: str, src: str = "闲置池") -> None:
         """从动作池随机发一个小动作(type9), 避免与上一个重复。唱歌池/闲置池共用。"""
         pool = [str(a).strip() for a in (pool or []) if str(a).strip()]
         if not pool or self.phase != "live" or self.sig is None or self._act_queue:
@@ -486,7 +488,7 @@ class DuplexSession:
         act = random.choice(cand)
         setattr(self, last_attr, act)
         self._act_queue = [act]
-        await self._fire_next_action()
+        await self._fire_next_action(src)
 
     # ---------- 放歌(2026-12-04, 豆包专属): 曲库本地 music/, 前端直接播 ----------
     # 与"让她唱"严格区分: 文本含 唱/点歌/听你唱 → 豆包自己唱(song_pattern);
@@ -1596,7 +1598,7 @@ class DuplexSession:
                             else:
                                 use = base
                             if use:
-                                asyncio.create_task(self._fire_pool_action(use, "_song_last"))
+                                asyncio.create_task(self._fire_pool_action(use, "_song_last", "唱歌池"))
                         elif (self._music.get("playing")
                               and not self._music.get("paused")
                               and not self.speaking):
@@ -1608,16 +1610,19 @@ class DuplexSession:
                                         if str(a).strip()]
                                 if pool:
                                     asyncio.create_task(self._fire_pool_action(
-                                        pool, "_music_last"))
+                                        pool, "_music_last", "听歌池"))
                         elif not self.speaking and not self._song_mode:
-                            idl = (appconf.load().get("action") or {}).get("idle") or {}
-                            if (idl.get("enabled", True)
-                                    and time.time() - self._last_act_ts >= float(idl.get("gap_s") or 12)):
-                                # 闲置池跟随当前形象(选项自带 idle_pool), 没有则退回全局池
-                                pool = ([str(a) for a in (active_avatar_option().get("idle_pool") or [])
-                                         if str(a).strip()]
-                                        or [str(a) for a in (idl.get("pool") or []) if str(a).strip()])
-                                asyncio.create_task(self._fire_pool_action(pool, "_idle_last"))
+                            # 闲置池跟随当前形象(选项自带 idle_pool), 没有则退回全局池。
+                            # ⚠ qwen 不发闲置池(2026-12-16): 简单池动作会盖过 FC 的
+                            #   要求化动作; 闲置感由 Vidu 服务端 idle_motion 兜底。
+                            if self.engine != "qwen":
+                                idl = (appconf.load().get("action") or {}).get("idle") or {}
+                                if (idl.get("enabled", True)
+                                        and time.time() - self._last_act_ts >= float(idl.get("gap_s") or 12)):
+                                    pool = ([str(a) for a in (active_avatar_option().get("idle_pool") or [])
+                                             if str(a).strip()]
+                                            or [str(a) for a in (idl.get("pool") or []) if str(a).strip()])
+                                    asyncio.create_task(self._fire_pool_action(pool, "_idle_last"))
                     qn = self._aq.qsize()
                     if qn > self._fstats["queued_peak"]:
                         self._fstats["queued_peak"] = qn
